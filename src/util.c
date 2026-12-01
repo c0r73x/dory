@@ -2,6 +2,7 @@
 #include "util.h"
 
 #include <errno.h>
+#include <gio/gunixmounts.h>
 #include <glib/gstdio.h>
 #include <string.h>
 
@@ -152,4 +153,55 @@ dory_find_terminal (void)
         }
     }
   return NULL;
+}
+
+/* ---- network mounts ---------------------------------------------------- */
+
+static GHashTable *network_mounts;   /* mount path -> NULL; NULL = stale */
+
+static gboolean
+fs_type_is_network (const char *type)
+{
+  static const char *const types[] = {
+    "nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "glusterfs",
+    "afs", "davfs", "fuse.sshfs", "fuse.rclone", "fuse.davfs2",
+  };
+
+  if (type == NULL)
+    return FALSE;
+  for (gsize i = 0; i < G_N_ELEMENTS (types); i++)
+    if (strcmp (type, types[i]) == 0)
+      return TRUE;
+  return FALSE;
+}
+
+static void
+network_mounts_changed (GUnixMountMonitor *monitor, gpointer data)
+{
+  g_clear_pointer (&network_mounts, g_hash_table_unref);
+}
+
+gboolean
+dory_path_is_network_mount (const char *path)
+{
+  static GUnixMountMonitor *monitor;
+
+  if (path == NULL)
+    return FALSE;
+  if (monitor == NULL)
+    {
+      monitor = g_unix_mount_monitor_get ();
+      g_signal_connect (monitor, "mounts-changed", G_CALLBACK (network_mounts_changed), NULL);
+    }
+  if (network_mounts == NULL)
+    {
+      GList *mounts = g_unix_mounts_get (NULL);
+
+      network_mounts = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+      for (GList *l = mounts; l != NULL; l = l->next)
+        if (fs_type_is_network (g_unix_mount_get_fs_type (l->data)))
+          g_hash_table_add (network_mounts, g_strdup (g_unix_mount_get_mount_path (l->data)));
+      g_list_free_full (mounts, (GDestroyNotify) g_unix_mount_free);
+    }
+  return g_hash_table_contains (network_mounts, path);
 }

@@ -75,6 +75,7 @@ struct _DoryBrowser
   GtkWidget *filter_revealer;
   GtkWidget *filter_entry;
   GtkWidget *status_label;
+  GtkWidget *statusbar;         /* owned; the frame places it */
 
   /* Models */
   GFile *dir;
@@ -211,9 +212,18 @@ static void
 cell_set_icon (Cell *cell, GFileInfo *info)
 {
   GIcon *icon = NULL;
+  g_autoptr (GIcon) remote = NULL;
 
   if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_STANDARD_ICON))
     icon = g_file_info_get_icon (info);
+  if (dory_info_is_dir (info))
+    {
+      GFile *file = dory_info_get_file (info);
+      g_autofree char *path = file != NULL ? g_file_get_path (file) : NULL;
+
+      if (dory_path_is_network_mount (path))
+        icon = remote = g_themed_icon_new_with_default_fallbacks ("folder-remote");
+    }
   if (icon)
     gtk_image_set_from_gicon (GTK_IMAGE (cell->image), icon);
   else
@@ -2259,6 +2269,13 @@ drop_done (GList *created, gpointer user_data)
   g_list_free (mine);
 }
 
+GtkWidget *
+dory_browser_get_statusbar (DoryBrowser *self)
+{
+  g_return_val_if_fail (DORY_IS_BROWSER (self), NULL);
+  return self->statusbar;
+}
+
 /* ------------------------------------------------------------------ */
 /* GObject                                                              */
 /* ------------------------------------------------------------------ */
@@ -2395,6 +2412,7 @@ dory_browser_dispose (GObject *object)
   GtkWidget *child;
   while ((child = gtk_widget_get_first_child (GTK_WIDGET (self))))
     gtk_widget_unparent (child);
+  g_clear_object (&self->statusbar);
   self->column_view = NULL;
   self->grid_view = NULL;
 
@@ -2594,7 +2612,8 @@ dory_browser_init (DoryBrowser *self)
   gtk_label_set_ellipsize (GTK_LABEL (self->status_label), PANGO_ELLIPSIZE_MIDDLE);
   gtk_widget_set_hexpand (self->status_label, TRUE);
   gtk_box_append (GTK_BOX (status), self->status_label);
-  gtk_widget_set_parent (status, widget);
+  /* Not ours to place: it spans the whole window, under the panes. */
+  self->statusbar = g_object_ref_sink (status);
 
   add_view_controllers (self, GTK_WIDGET (self->column_view));
   add_view_controllers (self, GTK_WIDGET (self->grid_view));

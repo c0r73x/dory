@@ -145,6 +145,7 @@ static const FrameAccel frame_accels[] = {
   { "zoom-out", NULL, { "<Control>minus", "<Control>KP_Subtract" } },
   { "zoom-reset", NULL, { "<Control>0", "<Control>KP_0" } },
   { "preview", NULL, { "F3" } },
+  { "sidebar", NULL, { "F9" } },
   { "properties-toggle", NULL, { "<Alt>Return", "<Alt>KP_Enter" } },
   { "open-terminal", NULL, { "F4" } },
 };
@@ -406,6 +407,18 @@ on_outer_position (GObject *paned, GParamSpec *pspec, gpointer user_data)
 
   if (pos >= 80)
     dory_settings_set_int (DORY_SETTING_SIDEBAR_WIDTH, pos);
+}
+
+static void
+set_sidebar_visible (DoryFrame *self, gboolean visible)
+{
+  gtk_widget_set_visible (GTK_WIDGET (self->sidebar), visible);
+  dory_settings_set_bool (DORY_SETTING_SIDEBAR_VISIBLE, visible);
+  /* Hiding it moves the divider to 0 (not saved, see on_outer_position);
+   * bring the remembered width back. */
+  if (visible)
+    gtk_paned_set_position (GTK_PANED (self->outer_paned),
+                            CLAMP (dory_settings_get_int (DORY_SETTING_SIDEBAR_WIDTH), 80, 600));
 }
 
 static void
@@ -1305,6 +1318,13 @@ action_preview (GSimpleAction *action, GVariant *value, gpointer user_data)
 }
 
 static void
+action_sidebar (GSimpleAction *action, GVariant *value, gpointer user_data)
+{
+  g_simple_action_set_state (action, value);
+  set_sidebar_visible (DORY_FRAME (user_data), g_variant_get_boolean (value));
+}
+
+static void
 action_properties_toggle (GSimpleAction *action, GVariant *param, gpointer user_data)
 {
   DoryFrame *self = user_data;
@@ -1422,6 +1442,7 @@ static const GActionEntry action_entries[] = {
   { .name = "zoom-out", .activate = action_zoom_out },
   { .name = "zoom-reset", .activate = action_zoom_reset },
   { .name = "preview", .state = "false", .change_state = action_preview },
+  { .name = "sidebar", .state = "true", .change_state = action_sidebar },
   { .name = "open-terminal", .activate = action_open_terminal },
 };
 
@@ -1633,6 +1654,7 @@ build_main_menu (DoryFrame *self)
   g_menu_append_section (menu, NULL, G_MENU_MODEL (s1));
 
   menu_append (s2, "Show Hidden Files", "frame.show-hidden");
+  menu_append (s2, "Show Sidebar", "frame.sidebar");
   menu_append (s2, "Show Preview", "frame.preview");
   g_menu_append_section (menu, NULL, G_MENU_MODEL (s2));
 
@@ -1839,13 +1861,18 @@ dory_frame_init (DoryFrame *self)
   gboolean preview_on = dory_settings_get_bool (DORY_SETTING_PREVIEW_VISIBLE);
   a = g_action_map_lookup_action (G_ACTION_MAP (self->actions), "preview");
   g_simple_action_set_state (G_SIMPLE_ACTION (a), g_variant_new_boolean (preview_on));
+  gboolean sidebar_on = dory_settings_get_bool (DORY_SETTING_SIDEBAR_VISIBLE);
+  a = g_action_map_lookup_action (G_ACTION_MAP (self->actions), "sidebar");
+  g_simple_action_set_state (G_SIMPLE_ACTION (a), g_variant_new_boolean (sidebar_on));
   on_browser_sort_changed (G_OBJECT (self->browser), NULL, self);
 
   /* Layout */
   self->box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_set_parent (self->box, widget);
   gtk_box_append (GTK_BOX (self->box), build_toolbar (self));
-  gtk_box_append (GTK_BOX (self->box), gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));
+  GtkWidget *sep = gtk_separator_new (GTK_ORIENTATION_HORIZONTAL);
+  gtk_widget_add_css_class (sep, "dory-toolbar-separator");
+  gtk_box_append (GTK_BOX (self->box), sep);
   gtk_box_append (GTK_BOX (self->box), build_message_bar (self));
 
   GtkWidget *center = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
@@ -1853,6 +1880,7 @@ dory_frame_init (DoryFrame *self)
   gtk_box_append (GTK_BOX (center), GTK_WIDGET (self->browser));
 
   self->inner_paned = gtk_paned_new (GTK_ORIENTATION_HORIZONTAL);
+  gtk_widget_add_css_class (self->inner_paned, "dory-preview-paned");
   gtk_paned_set_start_child (GTK_PANED (self->inner_paned), center);
   gtk_paned_set_end_child (GTK_PANED (self->inner_paned), GTK_WIDGET (self->preview));
   gtk_paned_set_resize_start_child (GTK_PANED (self->inner_paned), TRUE);
@@ -1863,6 +1891,7 @@ dory_frame_init (DoryFrame *self)
   gtk_widget_set_visible (GTK_WIDGET (self->preview), preview_on);
 
   self->outer_paned = gtk_paned_new (GTK_ORIENTATION_HORIZONTAL);
+  gtk_widget_add_css_class (self->outer_paned, "dory-sidebar-paned");
   gtk_paned_set_start_child (GTK_PANED (self->outer_paned), GTK_WIDGET (self->sidebar));
   gtk_paned_set_end_child (GTK_PANED (self->outer_paned), self->inner_paned);
   gtk_paned_set_resize_start_child (GTK_PANED (self->outer_paned), FALSE);
@@ -1872,7 +1901,9 @@ dory_frame_init (DoryFrame *self)
                           CLAMP (dory_settings_get_int (DORY_SETTING_SIDEBAR_WIDTH), 80, 600));
   gtk_widget_set_vexpand (self->outer_paned, TRUE);
   gtk_box_append (GTK_BOX (self->box), self->outer_paned);
+  gtk_box_append (GTK_BOX (self->box), dory_browser_get_statusbar (self->browser));
 
+  gtk_widget_set_visible (GTK_WIDGET (self->sidebar), sidebar_on);
   g_signal_connect (self->outer_paned, "notify::position", G_CALLBACK (on_outer_position), self);
   g_signal_connect (self->inner_paned, "notify::position", G_CALLBACK (on_inner_position), self);
   g_signal_connect (self->inner_paned, "notify::max-position", G_CALLBACK (on_inner_max_position), self);

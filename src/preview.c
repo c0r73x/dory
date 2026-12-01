@@ -1925,7 +1925,13 @@ show_info (DoryPreview *self, GFile *file, GFileInfo *info)
   if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME))
     set_name (self, g_file_info_get_display_name (info));
 
-  if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_STANDARD_ICON))
+  g_autofree char *local = g_file_get_path (self->file);
+  if (dory_info_is_dir (info) && dory_path_is_network_mount (local))
+    {
+      g_autoptr (GIcon) remote = g_themed_icon_new_with_default_fallbacks ("folder-remote");
+      show_icon (self, remote);
+    }
+  else if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_STANDARD_ICON))
     show_icon (self, g_file_info_get_icon (info));
 
   if (ct != NULL)

@@ -37,6 +37,11 @@ void   dory_info_set_file (GFileInfo *info, GFile *file);
 
 gboolean dory_info_is_dir (GFileInfo *info);
 
+/* TRUE when @path is where a network file system (NFS, SMB, sshfs, ...)
+ * is mounted.  Reads the mount table once and again when it changes
+ * (needs the main loop for that). */
+gboolean dory_path_is_network_mount (const char *path);
+
 /* GList of GFile* helpers. */
 GList *dory_file_list_copy (GList *files);   /* deep copy, refs each GFile */
 void   dory_file_list_free (GList *files);   /* g_list_free_full (files, g_object_unref) */

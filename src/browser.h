@@ -91,6 +91,10 @@ void dory_browser_reload (DoryBrowser *self);
 /* Give keyboard focus to the view. */
 void dory_browser_focus_view (DoryBrowser *self);
 
+/* The item count / selection line.  The browser keeps it up to date but
+ * does not place it: the caller packs it (it is not a child until then). */
+GtkWidget *dory_browser_get_statusbar (DoryBrowser *self);
+
 /* Signals:
  *   "file-activated"   (GFileInfo *info)  double click / Enter on one item
  *   "selection-changed" ()

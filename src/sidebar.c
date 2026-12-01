@@ -439,6 +439,8 @@ bookmark_icon_name (GFile *file)
     return "folder-symbolic";
   if (strcmp (path, g_get_home_dir ()) == 0)
     return "user-home-symbolic";
+  if (dory_path_is_network_mount (path))
+    return "folder-remote-symbolic";
   for (guint i = 0; i < G_N_ELEMENTS (special_dirs); i++)
     {
       const char *special = g_get_user_special_dir (special_dirs[i].directory);

@@ -20,7 +20,15 @@ static const char app_css[] =
   "dory-browser .dory-cut { opacity: 0.5; }\n"
   "dory-browser .dory-dimmed { opacity: 0.45; }\n"
   "dory-browser gridview > child { padding: 6px; border-radius: 6px; }\n"
-  "dory-browser .dory-statusbar { padding: 2px 8px; }\n"
+  ".dory-statusbar { padding: 4px 8px; }\n"
+  /* The pane dividers stay draggable but draw nothing; a theme or
+   * ~/.config/gtk-4.0/gtk.css can bring them back (see README). */
+  "paned.dory-sidebar-paned > separator,\n"
+  "paned.dory-preview-paned > separator { background: none; }\n"
+  /* Some themes give GtkTreeView, used only by the path completion
+   * popup, a light background; let the popover's colours through. */
+  "popover.entry-completion treeview.view:not(:selected) {"
+  " background-color: transparent; color: inherit; }\n"
   "dory-pathbar button.dory-current { font-weight: bold; }\n"
   "dory-preview { padding: 12px; }\n"
   "dory-preview .dory-preview-key { opacity: 0.7; }\n";

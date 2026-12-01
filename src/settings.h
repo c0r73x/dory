@@ -21,6 +21,7 @@ G_BEGIN_DECLS
 #define DORY_SETTING_PICKER_WIDTH    "picker-width"    /* int,    default 900  */
 #define DORY_SETTING_PICKER_HEIGHT   "picker-height"   /* int,    default 600  */
 #define DORY_SETTING_SIDEBAR_WIDTH   "sidebar-width"   /* int,    default 200  */
+#define DORY_SETTING_SIDEBAR_VISIBLE "sidebar-visible" /* bool,   default TRUE   */
 #define DORY_SETTING_PREVIEW_VISIBLE "preview-visible" /* bool,   default FALSE  */
 #define DORY_SETTING_PREVIEW_WIDTH   "preview-width"   /* int,    default 280  */
 #define DORY_SETTING_SINGLE_INSTANCE "single-instance" /* bool,   default TRUE: `dory` reuses the running process */

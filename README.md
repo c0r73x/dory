@@ -46,11 +46,66 @@ org.freedesktop.impl.portal.FileChooser=dory;gtk
 
 and restart `xdg-desktop-portal`.  Every other portal stays as it was.
 
+## Keys
+
+| Key | Action |
+| --- | --- |
+| F9 | Show or hide the sidebar |
+| F3 | Show or hide the preview pane |
+| F4 | Open a terminal here |
+| Ctrl+L | Type a location |
+| Ctrl+F | Search below this folder |
+| Ctrl+1 / Ctrl+2 | List / grid view |
+| Ctrl+plus / minus / 0 | Zoom |
+| Alt+Left / Right, BackSpace, mouse back/forward | History |
+| Alt+Up | Parent folder |
+
+Dory remembers the sidebar, preview pane, view, zoom and pane widths in
+`~/.config/dory/dory.ini`.
+
+## Preview scripts
+
+Executables in `~/.config/dory/preview.d/` run for every local file shown
+in the preview pane.  The file's absolute path is the only argument, its
+MIME type is in `$DORY_CONTENT_TYPE`, and each `Key<TAB>Value` line on
+stdout adds a row.  Scripts run in name order and their rows are listed
+in that order; when two give the same key, the first one's row is kept.
+
+A script's rows are shown only if it exits with status 0.  It is stopped
+after 15 seconds, its output is cut at 64 KiB, and its stderr goes to
+Dory's stderr.  `examples/preview.d/` has two: `music-tags` (ffprobe
+tags) and `sd-metadata` (Stable Diffusion prompts and settings from
+A1111 and ComfyUI images).
+
+## Theming
+
+Dory uses the GTK theme.  These hooks are for `~/.config/gtk-4.0/gtk.css`:
+
+```css
+/* The pane dividers draw nothing by default; bring them back: */
+paned.dory-sidebar-paned > separator,
+paned.dory-preview-paned > separator { background: image(alpha(currentColor, 0.15)); }
+
+/* Hide the line under the toolbar: */
+separator.dory-toolbar-separator { background: none; }
+
+/* Text in the grid and list views: */
+dory-browser dory-name > label,
+dory-browser columnview label { text-shadow: 0 1px 2px black; }
+
+/* The status bar at the bottom: */
+.dory-statusbar { padding: 4px 8px; }
+```
+
+Other node names: `dory-sidebar`, `dory-pathbar`, `dory-preview`,
+`.dory-media` (the audio controls in the preview).
+
 ## Runtime dependencies
 
 GTK ≥ 4.14, GLib ≥ 2.80, rsync, udisks2 (`udisksctl`), util-linux (`lsblk`),
 coreutils, `fd` or `plocate`.  Optional: tumbler (thumbnails), exiv2 (EXIF),
-ffmpeg (`ffprobe`, video details), a terminal (`$TERMINAL`).  On startup
+ffmpeg (`ffprobe`, video details), GStreamer and its plugins (audio and
+video playback, built when found), a terminal (`$TERMINAL`).  On startup
 Dory prints to stderr which of these are missing and what stops working.
 
 ## License
