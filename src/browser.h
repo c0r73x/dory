@@ -77,6 +77,14 @@ void dory_browser_set_single_selection (DoryBrowser *self, gboolean single);
 /* Type-to-filter: shows the filter entry with @text (empty string hides it). */
 void dory_browser_start_filter (DoryBrowser *self, const char *text);
 
+/* Sorting.  @column: "name", "size", "type", "modified" (plus "location" in
+ * search, "orig-location"/"deleted" in trash).  Saved in settings for the
+ * four common columns.  Properties "sort-column" (string) and
+ * "sort-descending" (bool) notify when the user clicks a column header. */
+void        dory_browser_set_sort (DoryBrowser *self, const char *column, gboolean descending);
+const char *dory_browser_get_sort_column (DoryBrowser *self);
+gboolean    dory_browser_get_sort_descending (DoryBrowser *self);
+
 /* Re-read the current folder. */
 void dory_browser_reload (DoryBrowser *self);
 
