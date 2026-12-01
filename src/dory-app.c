@@ -146,6 +146,41 @@ dory_app_shutdown (GApplication *app)
   G_APPLICATION_CLASS (dory_app_parent_class)->shutdown (app);
 }
 
+static void
+on_portal_owner_appeared (GDBusConnection *connection, const char *name,
+                          const char *owner, gpointer user_data)
+{
+  g_main_loop_quit (user_data);
+}
+
+static gboolean
+on_portal_owner_timeout (gpointer user_data)
+{
+  g_main_loop_quit (user_data);
+  return G_SOURCE_REMOVE;
+}
+
+/* Blocks until DORY_PORTAL_BUS_NAME has an owner, at most 5 s. */
+static gboolean
+wait_for_portal_owner (GDBusConnection *connection)
+{
+  g_autoptr (GMainLoop) loop = g_main_loop_new (NULL, FALSE);
+  guint watch = g_bus_watch_name_on_connection (connection, DORY_PORTAL_BUS_NAME,
+                                                G_BUS_NAME_WATCHER_FLAGS_NONE,
+                                                on_portal_owner_appeared, NULL,
+                                                loop, NULL);
+  guint timeout = g_timeout_add_seconds (5, on_portal_owner_timeout, loop);
+  g_main_loop_run (loop);
+
+  gboolean owned = g_main_context_find_source_by_id (NULL, timeout) != NULL;
+  if (owned)
+    g_source_remove (timeout);
+  else
+    g_printerr ("dory: the running instance did not take the portal name\n");
+  g_bus_unwatch_name (watch);
+  return owned;
+}
+
 /* `dory --portal`, run by D-Bus activation.  The first process becomes
  * the primary instance and serves the portal itself; when a file manager
  * already runs, it is asked to serve it and this process exits. */
@@ -173,10 +208,12 @@ dory_app_handle_local_options (GApplication *app, GVariantDict *options)
   if (g_application_get_is_remote (app))
     {
       g_action_group_activate_action (G_ACTION_GROUP (app), "portal", NULL);
+      /* When D-Bus started us, activation only succeeds if the name has an
+       * owner before we exit, so wait for the running instance to take it. */
       GDBusConnection *connection = g_application_get_dbus_connection (app);
-      if (connection != NULL)
-        g_dbus_connection_flush_sync (connection, NULL, NULL);
-      return 0;
+      if (connection == NULL)
+        return 1;
+      return wait_for_portal_owner (connection) ? 0 : 1;
     }
 
   self->portal_launch = TRUE;
