@@ -2,6 +2,8 @@
 
 *Fish are friends, not food.*
 
+Dory, like Nemo but dumb.
+
 A small GTK4 file manager that is also an `xdg-desktop-portal` file chooser.
 Plain C, GTK4 and GIO; no libadwaita.  It uses your GTK theme.
 
