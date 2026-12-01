@@ -33,9 +33,9 @@ executable('dory', dory_sources,
   include_directories: config_inc,
   install: true)
 
-if gst_dep.found()
+if gst_dep.found() and gst_app_dep.found()
   executable('dory-player', 'player.c',
-    dependencies: [gtk_dep, gio_dep, gst_dep],
+    dependencies: [gio_dep, gst_dep, gst_app_dep],
     include_directories: config_inc,
     install: true,
     install_dir: get_option('libexecdir'))

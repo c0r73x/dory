@@ -1,48 +1,64 @@
 /* player.c: dory-player, plays one audio or video file for the preview.
  *
- * Playback runs in this separate process because media decoders and GL
- * drivers do crash (a GStreamer assertion on some MP3s, Mesa on video
+ * Playback runs in this separate process because media decoders do crash
+ * (a GStreamer decodebin3 assertion on some MP3s, the GL driver on video
  * frames), and Dory also serves the file chooser portal.  A crash here
- * only ends playback.
+ * only ends playback.  Video is decoded in software and handed to Dory as
+ * plain RGBA frames, so no GL is used for it here.
  *
- *   dory-player [--] FILE     a window with the video and its controls
- *   dory-player --audio [--] FILE  no window, GStreamer's playbin (GTK's media
- *                             backend trips an assertion on some MP3s);
- *                             driven over stdin/stdout:
- *     in:  "play", "pause", "seek <µs>", "quit"
- *     out: "pos <µs> <duration µs> <playing 0|1>" four times a second,
- *          "ended", "error <message>"
+ *   dory-player [--size WxH] [--] FILE
+ *
+ * Driven over stdin/stdout:
+ *   in:  "play", "pause", "seek <µs>", "quit"
+ *   out: "pos <µs> <duration µs> <playing 0|1>"   four times a second
+ *        "frame <width> <height> <stride>" and then stride × height
+ *              bytes of RGBA, when the file has video
+ *        "ended", "error <message>"
+ * --size is the largest frame Dory wants; frames are scaled down to fit,
+ * keeping the aspect ratio.  Without it there are no frames (audio only).
  */
 
 #include "config.h"
 
-#include <gio/gunixinputstream.h>
+#include <gio/gio.h>
+#include <gst/app/gstappsink.h>
 #include <gst/gst.h>
-#include <gtk/gtk.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#define PLAYER_APP_ID DORY_APP_ID ".Player"
 #define REPORT_INTERVAL_MS 250
-/* playbin's GstPlayFlags: audio only (album art would open a window),
- * with software volume. */
-#define PLAY_FLAGS_AUDIO ((1 << 1) | (1 << 4))
+#define MAX_FRAME_SIDE 4096
+/* playbin's GstPlayFlags.  Not text: subtitles would be drawn into the
+ * frames. */
+#define PLAY_FLAG_VIDEO (1 << 0)
+#define PLAY_FLAG_AUDIO (1 << 1)
+#define PLAY_FLAG_SOFT_VOLUME (1 << 4)
 
-static gboolean audio_mode;
-static GFile *media_file;
-static GstElement *playbin;      /* audio mode */
+static GstElement *playbin;
 static gboolean playing;
 static gboolean ended;
-static GDataInputStream *commands;
+/* Frames come from a streaming thread, reports from the main loop. */
+static GMutex out_lock;
+
+/* Dory has gone away when its end of the pipe is closed: stop then. */
+static void
+write_all (const void *data, size_t size)
+{
+  if (fwrite (data, 1, size, stdout) != size)
+    _exit (0);
+}
 
 static void
 report (const char *line)
 {
-  /* Dory has gone away when stdout is closed: stop playing then. */
-  if (fputs (line, stdout) < 0 || fputc ('\n', stdout) < 0 || fflush (stdout) != 0)
+  g_mutex_lock (&out_lock);
+  write_all (line, strlen (line));
+  write_all ("\n", 1);
+  if (fflush (stdout) != 0)
     _exit (0);
+  g_mutex_unlock (&out_lock);
 }
 
 static gboolean
@@ -56,6 +72,68 @@ report_position (gpointer data)
                                            MAX (pos, 0) / 1000, MAX (dur, 0) / 1000, playing);
   report (line);
   return G_SOURCE_CONTINUE;
+}
+
+static void
+send_sample (GstSample *sample)
+{
+  GstCaps *caps = gst_sample_get_caps (sample);
+  GstBuffer *buffer = gst_sample_get_buffer (sample);
+  GstStructure *s = caps != NULL ? gst_caps_get_structure (caps, 0) : NULL;
+  int width = 0, height = 0;
+  GstMapInfo map;
+
+  if (s == NULL || buffer == NULL
+      || !gst_structure_get_int (s, "width", &width)
+      || !gst_structure_get_int (s, "height", &height)
+      || width <= 0 || height <= 0 || width > MAX_FRAME_SIDE || height > MAX_FRAME_SIDE)
+    return;
+  if (!gst_buffer_map (buffer, &map, GST_MAP_READ))
+    return;
+  /* RGBA rows need no padding, so the buffer is rows of width × 4 bytes;
+   * take the stride from the size all the same. */
+  gsize stride = map.size / (gsize) height;
+  if (stride >= (gsize) width * 4)
+    {
+      char header[64];
+      int n = g_snprintf (header, sizeof header, "frame %d %d %" G_GSIZE_FORMAT "\n",
+                          width, height, stride);
+
+      g_mutex_lock (&out_lock);
+      write_all (header, (size_t) n);
+      write_all (map.data, stride * (gsize) height);
+      if (fflush (stdout) != 0)
+        _exit (0);
+      g_mutex_unlock (&out_lock);
+    }
+  gst_buffer_unmap (buffer, &map);
+}
+
+static GstFlowReturn
+on_new_sample (GstAppSink *sink, gpointer data)
+{
+  GstSample *sample = gst_app_sink_pull_sample (sink);
+
+  if (sample != NULL)
+    {
+      send_sample (sample);
+      gst_sample_unref (sample);
+    }
+  return GST_FLOW_OK;
+}
+
+/* The frame shown while paused: the first one, or the one after a seek. */
+static GstFlowReturn
+on_new_preroll (GstAppSink *sink, gpointer data)
+{
+  GstSample *sample = gst_app_sink_pull_preroll (sink);
+
+  if (sample != NULL)
+    {
+      send_sample (sample);
+      gst_sample_unref (sample);
+    }
+  return GST_FLOW_OK;
 }
 
 static void
@@ -78,7 +156,14 @@ on_bus (GstBus *bus, GstMessage *msg, gpointer data)
       break;
     case GST_MESSAGE_ERROR:
       {
+        /* The first error says what went wrong; any after it are
+         * vaguer consequences ("state change failed"). */
+        static gboolean failed;
         g_autoptr (GError) error = NULL;
+
+        if (failed)
+          break;
+        failed = TRUE;
         gst_message_parse_error (msg, &error, NULL);
         g_autofree char *line = g_strdup_printf ("error %s", error->message);
         g_strdelimit (line, "\n", ' ');
@@ -92,21 +177,12 @@ on_bus (GstBus *bus, GstMessage *msg, gpointer data)
   return G_SOURCE_CONTINUE;
 }
 
-static void read_command (GMainLoop *loop);
-
-static void
-command_cb (GObject *source, GAsyncResult *res, gpointer data)
+/* Runs one command on the main loop. */
+static gboolean
+run_command (gpointer data)
 {
-  GMainLoop *loop = data;
-  g_autofree char *line = g_data_input_stream_read_line_finish (commands, res, NULL, NULL);
+  const char *line = data;
 
-  if (line == NULL || strcmp (line, "quit") == 0)
-    {
-      /* Dory closed the pipe or asked: either way, done. */
-      gst_element_set_state (playbin, GST_STATE_NULL);
-      g_main_loop_quit (loop);
-      return;
-    }
   if (strcmp (line, "play") == 0)
     {
       if (ended)
@@ -120,27 +196,118 @@ command_cb (GObject *source, GAsyncResult *res, gpointer data)
     {
       gint64 us = g_ascii_strtoll (line + 5, NULL, 10);
       ended = FALSE;
+      /* Accurate: short clips may have a single keyframe, at 0. */
       gst_element_seek_simple (playbin, GST_FORMAT_TIME,
-                               GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
+                               GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE,
                                MAX (us, 0) * 1000);
     }
   report_position (NULL);
-  read_command (loop);
+  return G_SOURCE_REMOVE;
 }
 
-static void
-read_command (GMainLoop *loop)
+/* Reads commands on a thread of its own, so that "quit" and Dory going
+ * away end the process even while the main loop or a streaming thread
+ * is stuck writing to a full pipe.  There is nothing to save: _exit. */
+static gpointer
+command_thread (gpointer data)
 {
-  g_data_input_stream_read_line_async (commands, G_PRIORITY_DEFAULT, NULL, command_cb, loop);
+  char *line = NULL;
+  size_t size = 0;
+  ssize_t len;
+
+  while ((len = getline (&line, &size, stdin)) > 0)
+    {
+      if (line[len - 1] == '\n')
+        line[len - 1] = '\0';
+      if (strcmp (line, "quit") == 0)
+        break;
+      g_main_context_invoke_full (NULL, G_PRIORITY_DEFAULT, run_command,
+                                  g_strdup (line), g_free);
+    }
+  _exit (0);
 }
 
-static int
-run_audio (void)
+/* videoconvert ! videoscale ! RGBA no larger than width × height ! appsink */
+static GstElement *
+make_video_sink (int width, int height)
 {
-  g_autoptr (GMainLoop) loop = NULL;
-  g_autofree char *uri = g_file_get_uri (media_file);
-  g_autoptr (GInputStream) in = g_unix_input_stream_new (STDIN_FILENO, FALSE);
+  g_autoptr (GError) error = NULL;
+  GstElement *bin = gst_parse_bin_from_description (
+    "videoconvert ! videoscale add-borders=false ! capsfilter name=fit ! appsink name=sink",
+    TRUE, &error);
+
+  if (bin == NULL)
+    {
+      g_printerr ("dory-player: %s\n", error->message);
+      return NULL;
+    }
+
+  g_autoptr (GstElement) fit = gst_bin_get_by_name (GST_BIN (bin), "fit");
+  g_autoptr (GstElement) sink = gst_bin_get_by_name (GST_BIN (bin), "sink");
+  g_autoptr (GstCaps) caps =
+    gst_caps_new_simple ("video/x-raw",
+                         "format", G_TYPE_STRING, "RGBA",
+                         "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
+                         "width", GST_TYPE_INT_RANGE, 1, width,
+                         "height", GST_TYPE_INT_RANGE, 1, height,
+                         NULL);
+  GstAppSinkCallbacks callbacks = {
+    .new_preroll = on_new_preroll,
+    .new_sample = on_new_sample,
+  };
+
+  g_object_set (fit, "caps", caps, NULL);
+  /* Keep to the clock and never queue: a late frame is dropped. */
+  g_object_set (sink, "sync", TRUE, "max-buffers", 1, "drop", TRUE, NULL);
+  gst_app_sink_set_callbacks (GST_APP_SINK (sink), &callbacks, NULL, NULL);
+  return bin;
+}
+
+static gboolean
+parse_size (const char *text, int *width, int *height)
+{
+  char *end = NULL;
+  gint64 w = g_ascii_strtoll (text, &end, 10);
+
+  if (end == NULL || *end != 'x')
+    return FALSE;
+  gint64 h = g_ascii_strtoll (end + 1, &end, 10);
+  if (*end != '\0' || w < 16 || h < 16 || w > MAX_FRAME_SIDE || h > MAX_FRAME_SIDE)
+    return FALSE;
+  *width = (int) w;
+  *height = (int) h;
+  return TRUE;
+}
+
+int
+main (int argc, char **argv)
+{
+  int arg = 1;
+  int width = 0, height = 0;
+
+  if (arg + 1 < argc && strcmp (argv[arg], "--size") == 0)
+    {
+      if (!parse_size (argv[arg + 1], &width, &height))
+        {
+          fprintf (stderr, "dory-player: bad --size %s\n", argv[arg + 1]);
+          return 2;
+        }
+      arg += 2;
+    }
+  if (arg < argc && strcmp (argv[arg], "--") == 0)
+    arg++;
+  if (arg != argc - 1)
+    {
+      fprintf (stderr, "usage: dory-player [--size WxH] [--] FILE\n");
+      return 2;
+    }
+
+  gst_init (NULL, NULL);
+
+  g_autoptr (GFile) file = g_file_new_for_commandline_arg (argv[arg]);
+  g_autofree char *uri = g_file_get_uri (file);
   g_autoptr (GstBus) bus = NULL;
+  guint flags = PLAY_FLAG_AUDIO | PLAY_FLAG_SOFT_VOLUME;
 
   playbin = gst_element_factory_make ("playbin", NULL);
   if (playbin == NULL)
@@ -148,86 +315,25 @@ run_audio (void)
       report ("error GStreamer's playbin element is missing");
       return 1;
     }
-  g_object_set (playbin, "uri", uri, "flags", PLAY_FLAGS_AUDIO, NULL);
+  /* Without the video flag, album art and video tracks open no window. */
+  if (width > 0)
+    {
+      GstElement *video_sink = make_video_sink (width, height);
+
+      if (video_sink != NULL)
+        {
+          g_object_set (playbin, "video-sink", video_sink, NULL);
+          flags |= PLAY_FLAG_VIDEO;
+        }
+    }
+  g_object_set (playbin, "uri", uri, "flags", flags, NULL);
   bus = gst_element_get_bus (playbin);
   gst_bus_add_watch (bus, on_bus, NULL);
 
-  loop = g_main_loop_new (NULL, FALSE);
-  commands = g_data_input_stream_new (in);
-  read_command (loop);
+  g_autoptr (GMainLoop) loop = g_main_loop_new (NULL, FALSE);
+  g_thread_unref (g_thread_new ("commands", command_thread, NULL));
   g_timeout_add (REPORT_INTERVAL_MS, report_position, NULL);
   set_playing (TRUE);
   g_main_loop_run (loop);
-  gst_element_set_state (playbin, GST_STATE_NULL);
   return 0;
-}
-
-static gboolean
-on_key (GtkEventControllerKey *controller, guint keyval, guint keycode,
-        GdkModifierType state, gpointer data)
-{
-  if (keyval == GDK_KEY_Escape || ((state & GDK_CONTROL_MASK) && keyval == GDK_KEY_w))
-    {
-      gtk_window_close (GTK_WINDOW (data));
-      return TRUE;
-    }
-  return FALSE;
-}
-
-/* Video: GTK's own player.  Some drivers crash while tearing down its GL
- * state, so the window's close ends the process at once; nothing is
- * left to save. */
-static gboolean
-on_close (GtkWindow *window, gpointer data)
-{
-  _exit (0);
-}
-
-static void
-activate (GApplication *app, gpointer data)
-{
-  GtkWidget *window = gtk_application_window_new (GTK_APPLICATION (app));
-  GtkWidget *video = gtk_video_new_for_file (media_file);
-  g_autofree char *name = g_file_get_basename (media_file);
-  g_autofree char *title = name ? g_filename_display_name (name) : g_strdup ("Dory");
-  GtkEventController *keys = gtk_event_controller_key_new ();
-
-  gtk_window_set_title (GTK_WINDOW (window), title);
-  gtk_window_set_default_size (GTK_WINDOW (window), 854, 480);
-  gtk_video_set_autoplay (GTK_VIDEO (video), TRUE);
-  gtk_window_set_child (GTK_WINDOW (window), video);
-  g_signal_connect (keys, "key-pressed", G_CALLBACK (on_key), window);
-  g_signal_connect (window, "close-request", G_CALLBACK (on_close), NULL);
-  gtk_widget_add_controller (window, keys);
-  gtk_window_present (GTK_WINDOW (window));
-}
-
-int
-main (int argc, char **argv)
-{
-  int arg = 1;
-
-  if (arg < argc && strcmp (argv[arg], "--audio") == 0)
-    {
-      audio_mode = TRUE;
-      arg++;
-    }
-  if (arg < argc && strcmp (argv[arg], "--") == 0)
-    arg++;
-  if (arg != argc - 1)
-    {
-      fprintf (stderr, "usage: dory-player [--audio] [--] FILE\n");
-      return 2;
-    }
-  media_file = g_file_new_for_commandline_arg (argv[arg]);
-  if (audio_mode)
-    {
-      gst_init (NULL, NULL);
-      return run_audio ();
-    }
-
-  /* Several players may run at once: no single-instance handover. */
-  g_autoptr (GtkApplication) app = gtk_application_new (PLAYER_APP_ID, G_APPLICATION_NON_UNIQUE);
-  g_signal_connect (app, "activate", G_CALLBACK (activate), NULL);
-  return g_application_run (G_APPLICATION (app), 1, argv);
 }

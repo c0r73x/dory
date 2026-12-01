@@ -17,5 +17,10 @@ install_data('io.github.c0r73x.Dory.desktop',
 install_data('icons/io.github.c0r73x.Dory.svg',
   install_dir: datadir / 'icons' / 'hicolor' / 'scalable' / 'apps')
 
+# Preview scripts that run unless the user turns them off (see README).
+install_data('preview.d/sd-metadata',
+  install_dir: datadir / 'dory' / 'preview.d',
+  install_mode: 'rwxr-xr-x')
+
 gnome = import('gnome')
 gnome.post_install(gtk_update_icon_cache: true, update_desktop_database: true)

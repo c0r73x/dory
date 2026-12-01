@@ -73,9 +73,14 @@ in that order; when two give the same key, the first one's row is kept.
 
 A script's rows are shown only if it exits with status 0.  It is stopped
 after 15 seconds, its output is cut at 64 KiB, and its stderr goes to
-Dory's stderr.  `examples/preview.d/` has two: `music-tags` (ffprobe
-tags) and `sd-metadata` (Stable Diffusion prompts and settings from
-A1111 and ComfyUI images).
+Dory's stderr.
+
+Dory installs one script, `sd-metadata` (needs Python 3): the prompts
+and settings that AUTOMATIC1111, Forge and ComfyUI store in images.
+Installed scripts live in `/usr/share/dory/preview.d/` (or
+`dory/preview.d/` in any `$XDG_DATA_DIRS` entry).  A file in `~/.config/dory/preview.d/`
+with the same name replaces one; an empty, non-executable file turns it
+off.
 
 ## Theming
 

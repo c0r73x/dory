@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Dory preview script: Stable Diffusion generation details.
 
-Copy to ~/.config/dory/preview.d/ and make it executable.  Dory runs it
+Installed with Dory in $datadir/dory/preview.d/.  Dory runs it
 with the file path as the only argument and the MIME type in
 $DORY_CONTENT_TYPE; every "Key<TAB>Value" line on stdout becomes a row
 in the preview pane.

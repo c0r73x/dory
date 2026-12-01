@@ -37,6 +37,10 @@
 #define SCRIPT_MAX_VALUE 4096
 
 /* ------------------------------------------------------------------ */
+/* dory-player's video frames: largest side asked for, and accepted. */
+#define PLAYER_FRAME_MAX 1280
+#define PLAYER_MAX_SIDE 4096
+
 /* Height clamp for the picture (GtkPicture is final and has no max)    */
 /* ------------------------------------------------------------------ */
 
@@ -160,6 +164,12 @@ typedef enum
   ROW_ISO,
   ROW_FOCAL,
   ROW_GPS,
+  ROW_TITLE,
+  ROW_ARTIST,
+  ROW_ALBUM,
+  ROW_TRACK,
+  ROW_YEAR,
+  ROW_GENRE,
   ROW_DURATION,
   ROW_VIDEO,
   ROW_AUDIO,
@@ -185,6 +195,12 @@ static const char *const row_keys[N_ROWS] = {
   [ROW_ISO] = "ISO",
   [ROW_FOCAL] = "Focal length",
   [ROW_GPS] = "GPS",
+  [ROW_TITLE] = "Title",
+  [ROW_ARTIST] = "Artist",
+  [ROW_ALBUM] = "Album",
+  [ROW_TRACK] = "Track",
+  [ROW_YEAR] = "Year",
+  [ROW_GENRE] = "Genre",
   [ROW_DURATION] = "Duration",
   [ROW_VIDEO] = "Video",
   [ROW_AUDIO] = "Audio",
@@ -206,15 +222,15 @@ struct _DoryPreview
   GtkWidget *icon;
   GtkWidget *text_frame;
   GtkWidget *text_label;
-  /* Playback runs in dory-player; nothing autoplays.  Audio plays
-   * under the controls below, video in the player's own window. */
+  /* Playback runs in dory-player; nothing autoplays.  Video frames
+   * replace the thumbnail in the picture above the controls. */
   GtkWidget *media_box;      /* play button, position, time */
   GtkWidget *play_button;
-  GtkWidget *media_scale;    /* audio only */
-  GtkWidget *media_time;     /* audio only */
+  GtkWidget *media_scale;
+  GtkWidget *media_time;
   GtkWidget *media_error;
   gboolean media_video;
-  GSubprocess *player;       /* audio: dory-player --audio */
+  GSubprocess *player;       /* dory-player, while it runs */
   GDataInputStream *player_out;
   GCancellable *player_cancel;
   gboolean player_playing;
@@ -346,7 +362,7 @@ format_time (gint64 usec)
   return g_strdup_printf ("%d:%02d", (int) (s / 60), (int) (s % 60));
 }
 
-/* Stops the audio player, if one runs.  Killing is fine: it holds no
+/* Stops the player, if one runs.  Killing is fine: it holds no
  * state worth keeping. */
 static void
 player_stop (DoryPreview *self)
@@ -378,9 +394,23 @@ typedef struct
 {
   DoryPreview *self;
   GCancellable *cancel;
+  /* A frame being read: its pixels follow its "frame" line. */
+  guint8 *pixels;
+  gsize size;
+  int width, height;
+  gsize stride;
 } PlayerRead;
 
 static void player_read_next (DoryPreview *self);
+
+static void
+player_read_free (PlayerRead *pr)
+{
+  g_object_unref (pr->cancel);
+  g_object_unref (pr->self);
+  g_free (pr->pixels);
+  g_free (pr);
+}
 
 static void
 player_waited_cb (GObject *source, GAsyncResult *res, gpointer data)
@@ -396,9 +426,72 @@ player_waited_cb (GObject *source, GAsyncResult *res, gpointer data)
        * one cancels the old run first). */
       media_show_error (pr->self, "The player stopped unexpectedly.");
     }
-  g_object_unref (pr->cancel);
-  g_object_unref (pr->self);
-  g_free (pr);
+  player_read_free (pr);
+}
+
+/* The player's stdout ended: it exited, find out how. */
+static void
+player_exited (DoryPreview *self, PlayerRead *pr)
+{
+  GSubprocess *proc = self->player;
+
+  g_clear_object (&self->player_out);
+  self->player = NULL;
+  media_set_playing (self, FALSE);
+  g_subprocess_wait_async (proc, pr->cancel, player_waited_cb, pr);
+  g_object_unref (proc);
+}
+
+static void
+player_frame_cb (GObject *source, GAsyncResult *res, gpointer data)
+{
+  PlayerRead *pr = data;
+  DoryPreview *self = pr->self;
+  gsize got = 0;
+  gboolean ok = g_input_stream_read_all_finish (G_INPUT_STREAM (source), res, &got, NULL);
+
+  if (g_cancellable_is_cancelled (pr->cancel))
+    {
+      player_read_free (pr);
+      return;
+    }
+  if (!ok || got != pr->size)
+    {
+      player_exited (self, pr);
+      return;
+    }
+
+  g_autoptr (GBytes) bytes = g_bytes_new_take (g_steal_pointer (&pr->pixels), pr->size);
+  g_autoptr (GdkTexture) texture =
+    gdk_memory_texture_new (pr->width, pr->height, GDK_MEMORY_R8G8B8A8, bytes, pr->stride);
+  show_texture (self, texture);
+  player_read_free (pr);
+  player_read_next (self);
+}
+
+/* Starts reading the pixels after a "frame <width> <height> <stride>"
+ * line.  FALSE if the header makes no sense; the stream cannot be read
+ * on after that. */
+static gboolean
+player_read_frame (DoryPreview *self, PlayerRead *pr, const char *header)
+{
+  char *end = NULL;
+  gint64 width = g_ascii_strtoll (header, &end, 10);
+  gint64 height = g_ascii_strtoll (end, &end, 10);
+  gint64 stride = g_ascii_strtoll (end, &end, 10);
+
+  if (*end != '\0' || width < 1 || height < 1 || width > PLAYER_MAX_SIDE
+      || height > PLAYER_MAX_SIDE || stride < width * 4 || stride > width * 4 + 64)
+    return FALSE;
+  pr->width = (int) width;
+  pr->height = (int) height;
+  pr->stride = (gsize) stride;
+  pr->size = pr->stride * (gsize) height;
+  pr->pixels = g_malloc (pr->size);
+  /* player_out is buffered: whatever it holds already is read first. */
+  g_input_stream_read_all_async (G_INPUT_STREAM (self->player_out), pr->pixels, pr->size,
+                                 G_PRIORITY_DEFAULT, pr->cancel, player_frame_cb, pr);
+  return TRUE;
 }
 
 static void
@@ -442,26 +535,25 @@ player_read_cb (GObject *source, GAsyncResult *res, gpointer data)
 
   if (g_cancellable_is_cancelled (pr->cancel))
     {
-      g_object_unref (pr->cancel);
-      g_object_unref (pr->self);
-      g_free (pr);
+      player_read_free (pr);
       return;
     }
   if (line == NULL)
     {
-      /* The player exited: find out how. */
-      GSubprocess *proc = self->player;
-      g_clear_object (&self->player_out);
-      self->player = NULL;
-      media_set_playing (self, FALSE);
-      g_subprocess_wait_async (proc, pr->cancel, player_waited_cb, pr);
-      g_object_unref (proc);
+      player_exited (self, pr);
+      return;
+    }
+  if (g_str_has_prefix (line, "frame "))
+    {
+      if (player_read_frame (self, pr, line + 6))
+        return;
+      /* Out of step with the player: stop it, as if it had crashed. */
+      g_subprocess_force_exit (self->player);
+      player_exited (self, pr);
       return;
     }
   player_line (self, line);
-  g_object_unref (pr->cancel);
-  g_object_unref (pr->self);
-  g_free (pr);
+  player_read_free (pr);
   player_read_next (self);
 }
 
@@ -476,20 +568,34 @@ player_read_next (DoryPreview *self)
                                        pr->cancel, player_read_cb, pr);
 }
 
+/* Video frames come at the picture's width in pixels, no larger than
+ * PLAYER_FRAME_MAX: the picture shows them without scaling up. */
 static GSubprocess *
-player_spawn (DoryPreview *self, gboolean audio, GSubprocessFlags flags)
+player_spawn (DoryPreview *self)
 {
   const char *player = player_path ();
   g_autofree char *path = g_file_get_path (self->file);
   g_autoptr (GError) error = NULL;
+  g_autoptr (GStrvBuilder) argv = g_strv_builder_new ();
+  g_auto (GStrv) args = NULL;
   GSubprocess *proc;
 
   if (player == NULL || path == NULL)
     return NULL;
-  if (audio)
-    proc = g_subprocess_new (flags, &error, player, "--audio", "--", path, NULL);
-  else
-    proc = g_subprocess_new (flags, &error, player, "--", path, NULL);
+  g_strv_builder_add (argv, player);
+  if (self->media_video)
+    {
+      int scale = MAX (1, gtk_widget_get_scale_factor (GTK_WIDGET (self)));
+      int side = CLAMP (gtk_widget_get_width (GTK_WIDGET (self)) * scale, 320, PLAYER_FRAME_MAX);
+
+      g_strv_builder_add (argv, "--size");
+      g_strv_builder_take (argv, g_strdup_printf ("%dx%d", side, side));
+    }
+  g_strv_builder_add_many (argv, "--", path, NULL);
+  args = g_strv_builder_end (argv);
+  proc = g_subprocess_newv ((const char *const *) args,
+                            G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE,
+                            &error);
   if (proc == NULL)
     {
       g_autofree char *text = g_strdup_printf ("Cannot play: %s", error->message);
@@ -507,22 +613,13 @@ on_play_clicked (GtkButton *button, gpointer data)
     return;
   gtk_widget_set_visible (self->media_error, FALSE);
 
-  if (self->media_video)
-    {
-      /* Its own window, which lives on its own; GSubprocess reaps it. */
-      g_autoptr (GSubprocess) proc =
-        player_spawn (self, FALSE, G_SUBPROCESS_FLAGS_NONE);
-      return;
-    }
-
   if (self->player != NULL)
     {
       player_send (self, self->player_playing ? "pause" : "play");
       return;
     }
   player_stop (self);   /* a finished run's leftovers */
-  self->player = player_spawn (self, TRUE,
-                               G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE);
+  self->player = player_spawn (self);
   if (self->player == NULL)
     return;
   self->player_cancel = g_cancellable_new ();
@@ -551,9 +648,6 @@ media_offer (DoryPreview *self, gboolean video)
     return;
   self->media_video = video;
   media_set_playing (self, FALSE);
-  gtk_widget_set_tooltip_text (self->play_button, video ? "Play in a window" : "Play");
-  gtk_widget_set_visible (self->media_scale, !video);
-  gtk_widget_set_visible (self->media_time, !video);
   gtk_widget_set_sensitive (self->media_scale, FALSE);
   gtk_range_set_value (GTK_RANGE (self->media_scale), 0);
   gtk_label_set_text (GTK_LABEL (self->media_time), "");
@@ -1459,6 +1553,77 @@ describe_codec (GHashTable *table, int stream)
   return g_strdup (codec);
 }
 
+/* Tags as ffprobe names them, lower-cased (ID3 and MP4 tags come out in
+ * lower case, Vorbis comments as written), and the row each one fills.
+ * The first one present wins. */
+static const struct
+{
+  const char *tag;
+  Row row;
+} media_tags[] = {
+  { "title", ROW_TITLE },
+  { "artist", ROW_ARTIST },
+  { "album_artist", ROW_ARTIST },
+  { "albumartist", ROW_ARTIST },
+  { "album", ROW_ALBUM },
+  { "track", ROW_TRACK },
+  { "tracknumber", ROW_TRACK },
+  { "date", ROW_YEAR },
+  { "year", ROW_YEAR },
+  { "originaldate", ROW_YEAR },
+  { "genre", ROW_GENRE },
+};
+
+/* Tags live in the container (MP3, FLAC, MP4) or, for Ogg and Opus, in
+ * the audio stream. */
+static void
+show_media_tags (DoryPreview *self, GHashTable *table, int audio)
+{
+  g_autofree char *stream_prefix = audio >= 0 ? g_strdup_printf ("streams.stream.%d.tags.", audio)
+                                              : NULL;
+  g_autoptr (GHashTable) tags = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  GHashTableIter iter;
+  const char *key;
+  const char *value;
+
+  g_hash_table_iter_init (&iter, table);
+  while (g_hash_table_iter_next (&iter, (gpointer *) &key, (gpointer *) &value))
+    {
+      const char *name = NULL;
+
+      if (g_str_has_prefix (key, "format.tags."))
+        name = key + strlen ("format.tags.");
+      else if (stream_prefix != NULL && g_str_has_prefix (key, stream_prefix))
+        name = key + strlen (stream_prefix);
+      if (name == NULL || value == NULL || *value == '\0')
+        continue;
+      /* The container's tag wins over the stream's. */
+      char *lower = g_ascii_strdown (name, -1);
+      if (g_str_has_prefix (key, "format.") || !g_hash_table_contains (tags, lower))
+        g_hash_table_replace (tags, lower, (gpointer) value);
+      else
+        g_free (lower);
+    }
+
+  gboolean done[N_ROWS] = { FALSE };
+  for (gsize i = 0; i < G_N_ELEMENTS (media_tags); i++)
+    {
+      Row row = media_tags[i].row;
+      const char *text = g_hash_table_lookup (tags, media_tags[i].tag);
+
+      if (done[row] || text == NULL)
+        continue;
+      g_autofree char *valid = g_utf8_make_valid (text, -1);
+      g_strstrip (valid);
+      if (*valid == '\0')
+        continue;
+      if (row == ROW_YEAR && strlen (valid) > 10)
+        valid[10] = '\0';   /* a full timestamp: the date is enough */
+      row_set (self, row, valid);
+      done[row] = TRUE;
+    }
+}
+
 static void
 parse_ffprobe (DoryPreview *self, const char *output)
 {
@@ -1481,6 +1646,8 @@ parse_ffprobe (DoryPreview *self, const char *output)
       else if (audio < 0 && strcmp (type, "audio") == 0)
         audio = i;
     }
+
+  show_media_tags (self, table, audio);
 
   value = flat_get (table, -1, "duration");
   if (value != NULL)
@@ -1679,8 +1846,8 @@ start_ffprobe (DoryPreview *self, GFile *file, const char *path)
 /* preview.d scripts                                                    */
 /* ------------------------------------------------------------------ */
 
-/* Executables in $XDG_CONFIG_HOME/dory/preview.d run for every previewed
- * local file: argv[1] is its absolute path, $DORY_CONTENT_TYPE its MIME
+/* Executables in preview.d (see list_scripts_thread) run for every
+ * previewed local file: argv[1] is its absolute path, $DORY_CONTENT_TYPE its MIME
  * type.  Each stdout line "Key<TAB>Value" adds a row under Dory's own;
  * other lines are ignored.  Same 15 s timeout as Dory's own tools. */
 
@@ -1774,26 +1941,66 @@ script_run_free (ScriptRun *run)
   g_free (run);
 }
 
-/* Worker thread: sorted paths of the executables in preview.d. */
+/* Adds dir's scripts to @scripts, except names an earlier directory
+ * already had (@seen): a file there, executable or not, decides. */
 static void
-list_scripts_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
+add_scripts_from (const char *dir_path, GHashTable *seen, GPtrArray *scripts)
 {
-  g_autofree char *dir_path = g_build_filename (g_get_user_config_dir (), "dory", SCRIPT_DIR, NULL);
   g_autoptr (GDir) dir = g_dir_open (dir_path, 0, NULL);
-  GPtrArray *scripts = g_ptr_array_new_with_free_func (g_free);
   const char *name;
 
   while (dir != NULL && (name = g_dir_read_name (dir)) != NULL)
     {
-      if (name[0] == '.' || g_str_has_suffix (name, "~"))
+      if (name[0] == '.' || g_str_has_suffix (name, "~") || g_hash_table_contains (seen, name))
         continue;
+      g_hash_table_add (seen, g_strdup (name));
       char *path = g_build_filename (dir_path, name, NULL);
       if (g_file_test (path, G_FILE_TEST_IS_REGULAR) && g_file_test (path, G_FILE_TEST_IS_EXECUTABLE))
         g_ptr_array_add (scripts, path);
       else
         g_free (path);
     }
-  g_ptr_array_sort_values (scripts, (GCompareFunc) strcmp);
+}
+
+static int
+compare_basenames (gconstpointer a, gconstpointer b)
+{
+  const char *pa = *(const char *const *) a;
+  const char *pb = *(const char *const *) b;
+
+  return strcmp (strrchr (pa, '/') + 1, strrchr (pb, '/') + 1);
+}
+
+/* Worker thread: the paths of the preview.d scripts, sorted by name.
+ * $XDG_CONFIG_HOME/dory/preview.d comes first, then dory/preview.d in
+ * each $XDG_DATA_DIRS and in Dory's own datadir, where Dory installs
+ * its scripts.  A user's file with an installed script's name replaces
+ * it; one that is not executable (an empty file) turns it off. */
+static void
+list_scripts_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
+{
+  g_autoptr (GHashTable) seen = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  g_autoptr (GPtrArray) dirs = g_ptr_array_new_with_free_func (g_free);
+  GPtrArray *scripts = g_ptr_array_new_with_free_func (g_free);
+  const char *const *data_dirs = g_get_system_data_dirs ();
+
+  g_ptr_array_add (dirs, g_build_filename (g_get_user_config_dir (), "dory", SCRIPT_DIR, NULL));
+  for (int i = 0; data_dirs[i] != NULL; i++)
+    g_ptr_array_add (dirs, g_build_filename (data_dirs[i], "dory", SCRIPT_DIR, NULL));
+  g_ptr_array_add (dirs, g_build_filename (DORY_DATADIR, "dory", SCRIPT_DIR, NULL));
+
+  for (guint i = 0; i < dirs->len; i++)
+    {
+      const char *dir = g_ptr_array_index (dirs, i);
+      gboolean repeated = FALSE;
+
+      /* $XDG_DATA_DIRS usually holds DORY_DATADIR already. */
+      for (guint j = 0; j < i && !repeated; j++)
+        repeated = strcmp (dir, g_ptr_array_index (dirs, j)) == 0;
+      if (!repeated)
+        add_scripts_from (dir, seen, scripts);
+    }
+  g_ptr_array_sort (scripts, compare_basenames);
   g_task_return_pointer (task, scripts, (GDestroyNotify) g_ptr_array_unref);
 }
 
