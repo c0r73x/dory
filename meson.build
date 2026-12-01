@@ -27,6 +27,8 @@ glib_req = '>= 2.80'
 gio_dep = dependency('gio-unix-2.0', version: glib_req)
 gtk_dep = dependency('gtk4', version: '>= 4.14')
 gtk_wayland_dep = dependency('gtk4-wayland', version: '>= 4.14')
+# roundf() and friends; part of libc on some systems.
+m_dep = cc.find_library('m', required: false)
 # Only for dory-player (audio/video in the preview); without it, no playback.
 gst_dep = dependency('gstreamer-1.0', required: get_option('player'))
 gst_app_dep = dependency('gstreamer-app-1.0', required: get_option('player'))

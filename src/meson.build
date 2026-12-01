@@ -28,7 +28,7 @@ dory_sources = [
 ]
 
 executable('dory', dory_sources,
-  dependencies: [core_dep, gtk_dep, gtk_wayland_dep,
+  dependencies: [core_dep, gtk_dep, gtk_wayland_dep, m_dep,
                  dependency('gdk-pixbuf-2.0')],
   include_directories: config_inc,
   install: true)
