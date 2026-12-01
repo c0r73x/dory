@@ -7,6 +7,7 @@ project('dory', 'c',
     'c_std=gnu17',
     'warning_level=2',
     'buildtype=debugoptimized',
+    'b_ndebug=if-release',
   ],
 )
 
