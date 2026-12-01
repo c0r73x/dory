@@ -102,6 +102,7 @@ struct _DoryBrowser
   gboolean pending_cleared;
   gboolean pending_scrolled;
   guint pending_timeout;
+  guint pending_idle;           /* re-check after the models settled */
 
   /* Bound cells, for refreshing the "cut" look when the clipboard changes */
   GHashTable *bound_cells;      /* GtkWidget -> NULL */
@@ -1085,6 +1086,7 @@ clear_pending (DoryBrowser *self)
 {
   g_hash_table_remove_all (self->pending);
   g_clear_handle_id (&self->pending_timeout, g_source_remove);
+  g_clear_handle_id (&self->pending_idle, g_source_remove);
 }
 
 static void
@@ -1114,6 +1116,19 @@ check_pending (DoryBrowser *self, guint position, guint n_added)
           return;
         }
     }
+}
+
+/* Selecting from inside an items-changed emission is unsafe: the selection
+ * model and the views may not have seen the change yet.  Look again from
+ * an idle instead. */
+static gboolean
+pending_idle_cb (gpointer user_data)
+{
+  DoryBrowser *self = user_data;
+
+  self->pending_idle = 0;
+  check_pending (self, 0, g_list_model_get_n_items (G_LIST_MODEL (self->sort_model)));
+  return G_SOURCE_REMOVE;
 }
 
 static gboolean
@@ -1166,7 +1181,8 @@ on_sorted_items_changed (GListModel *model, guint position, guint removed, guint
 {
   DoryBrowser *self = user_data;
 
-  check_pending (self, position, added);
+  if (added > 0 && g_hash_table_size (self->pending) > 0 && !self->pending_idle)
+    self->pending_idle = g_idle_add (pending_idle_cb, self);
   schedule_status (self);
   if (!self->items_changed_idle)
     self->items_changed_idle = g_idle_add_full (G_PRIORITY_LOW, items_changed_idle_cb, self, NULL);
