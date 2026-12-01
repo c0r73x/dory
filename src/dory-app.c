@@ -8,8 +8,8 @@
 struct _DoryApp
 {
   GtkApplication parent_instance;
-  gboolean portal;
-  guint owner_id;
+  guint owner_id;           /* portal bus name, 0 when not serving */
+  gboolean portal_launch;   /* this run was started by `--portal`: no window */
 };
 
 G_DEFINE_FINAL_TYPE (DoryApp, dory_app, GTK_TYPE_APPLICATION)
@@ -52,9 +52,37 @@ on_bus_acquired (GDBusConnection *connection, const char *name, gpointer user_da
 static void
 on_name_lost (GDBusConnection *connection, const char *name, gpointer user_data)
 {
-  /* Another instance owns the name, or the bus went away. */
-  g_message ("Lost bus name %s, exiting", name);
-  g_application_quit (G_APPLICATION (user_data));
+  DoryApp *self = DORY_APP (user_data);
+
+  /* Another process owns the name, or the bus went away.  File manager
+   * windows stay; the process exits once the last one closes. */
+  g_message ("Lost bus name %s", name);
+  if (self->owner_id != 0)
+    {
+      g_clear_handle_id (&self->owner_id, g_bus_unown_name);
+      g_application_release (G_APPLICATION (self));
+    }
+}
+
+/* Serve the FileChooser portal from this process.  Holds the application
+ * while the bus name is ours, so closing the last window keeps it running. */
+static void
+dory_app_start_portal (DoryApp *self)
+{
+  if (self->owner_id != 0)
+    return;
+
+  g_application_hold (G_APPLICATION (self));
+  self->owner_id = g_bus_own_name (G_BUS_TYPE_SESSION, DORY_PORTAL_BUS_NAME,
+                                   G_BUS_NAME_OWNER_FLAGS_NONE,
+                                   on_bus_acquired, NULL, on_name_lost,
+                                   self, NULL);
+}
+
+static void
+portal_activated (GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  dory_app_start_portal (DORY_APP (user_data));
 }
 
 static void
@@ -71,41 +99,31 @@ new_window_activated (GSimpleAction *action, GVariant *param, gpointer user_data
   gtk_window_present (GTK_WINDOW (dory_window_new (app, location != NULL ? location : home)));
 }
 
+/* Closes the file manager windows.  Open pickers stay, and a process that
+ * serves the portal keeps running for the next request. */
 static void
 quit_activated (GSimpleAction *action, GVariant *param, gpointer user_data)
 {
   GtkApplication *app = GTK_APPLICATION (user_data);
   GList *windows = g_list_copy (gtk_application_get_windows (app));
   for (GList *l = windows; l != NULL; l = l->next)
-    gtk_window_close (l->data);
+    if (DORY_IS_WINDOW (l->data))
+      gtk_window_close (l->data);
   g_list_free (windows);
 }
 
 static void
 dory_app_startup (GApplication *app)
 {
-  DoryApp *self = DORY_APP (app);
-
   G_APPLICATION_CLASS (dory_app_parent_class)->startup (app);
 
   dory_settings_init ();
   load_css ();
 
-  if (self->portal)
-    {
-      /* Stay alive while we own the name; xdg-desktop-portal activates us
-       * through the D-Bus service file. */
-      g_application_hold (app);
-      self->owner_id = g_bus_own_name (G_BUS_TYPE_SESSION, DORY_PORTAL_BUS_NAME,
-                                       G_BUS_NAME_OWNER_FLAGS_NONE,
-                                       on_bus_acquired, NULL, on_name_lost,
-                                       self, NULL);
-      return;
-    }
-
   static const GActionEntry entries[] = {
     { .name = "new-window", .activate = new_window_activated },
     { .name = "quit", .activate = quit_activated },
+    { .name = "portal", .activate = portal_activated },
   };
   g_action_map_add_action_entries (G_ACTION_MAP (app), entries, G_N_ELEMENTS (entries), app);
 
@@ -128,11 +146,55 @@ dory_app_shutdown (GApplication *app)
   G_APPLICATION_CLASS (dory_app_parent_class)->shutdown (app);
 }
 
+/* `dory --portal`, run by D-Bus activation.  The first process becomes
+ * the primary instance and serves the portal itself; when a file manager
+ * already runs, it is asked to serve it and this process exits. */
+static int
+dory_app_handle_local_options (GApplication *app, GVariantDict *options)
+{
+  DoryApp *self = DORY_APP (app);
+  g_autoptr (GError) error = NULL;
+
+  if (g_variant_dict_contains (options, "version"))
+    {
+      g_print ("dory %s\n", DORY_VERSION);
+      return 0;
+    }
+
+  if (!g_variant_dict_contains (options, "portal"))
+    return -1;
+
+  if (!g_application_register (app, NULL, &error))
+    {
+      g_printerr ("dory: %s\n", error->message);
+      return 1;
+    }
+
+  if (g_application_get_is_remote (app))
+    {
+      g_action_group_activate_action (G_ACTION_GROUP (app), "portal", NULL);
+      GDBusConnection *connection = g_application_get_dbus_connection (app);
+      if (connection != NULL)
+        g_dbus_connection_flush_sync (connection, NULL, NULL);
+      return 0;
+    }
+
+  self->portal_launch = TRUE;
+  dory_app_start_portal (self);
+  return -1;
+}
+
 static void
 dory_app_activate (GApplication *app)
 {
-  if (DORY_APP (app)->portal)
-    return;
+  DoryApp *self = DORY_APP (app);
+
+  /* The activation that follows `--portal` opens nothing. */
+  if (self->portal_launch)
+    {
+      self->portal_launch = FALSE;
+      return;
+    }
 
   g_autoptr (GFile) home = g_file_new_for_path (g_get_home_dir ());
   gtk_window_present (GTK_WINDOW (dory_window_new (GTK_APPLICATION (app), home)));
@@ -141,9 +203,6 @@ dory_app_activate (GApplication *app)
 static void
 dory_app_open (GApplication *app, GFile **files, int n_files, const char *hint)
 {
-  if (DORY_APP (app)->portal)
-    return;
-
   for (int i = 0; i < n_files; i++)
     gtk_window_present (GTK_WINDOW (dory_window_new (GTK_APPLICATION (app), files[i])));
 }
@@ -157,27 +216,27 @@ dory_app_class_init (DoryAppClass *klass)
   app_class->shutdown = dory_app_shutdown;
   app_class->activate = dory_app_activate;
   app_class->open = dory_app_open;
+  app_class->handle_local_options = dory_app_handle_local_options;
 }
 
 static void
 dory_app_init (DoryApp *self)
 {
+  static const GOptionEntry options[] = {
+    { "portal", 0, 0, G_OPTION_ARG_NONE, NULL,
+      "Serve the FileChooser portal (started by D-Bus)", NULL },
+    { "version", 0, 0, G_OPTION_ARG_NONE, NULL, "Show the version", NULL },
+    { NULL }
+  };
+  g_application_add_main_option_entries (G_APPLICATION (self), options);
+  g_application_set_option_context_parameter_string (G_APPLICATION (self), "[DIR|FILE…]");
 }
 
 DoryApp *
-dory_app_new (gboolean portal_mode)
+dory_app_new (void)
 {
-  GApplicationFlags flags = portal_mode ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_HANDLES_OPEN;
-  DoryApp *self = g_object_new (DORY_TYPE_APP,
-                                "application-id", portal_mode ? DORY_APP_ID ".Portal" : DORY_APP_ID,
-                                "flags", flags,
-                                NULL);
-  self->portal = portal_mode;
-  return self;
-}
-
-gboolean
-dory_app_is_portal (DoryApp *self)
-{
-  return self->portal;
+  return g_object_new (DORY_TYPE_APP,
+                       "application-id", DORY_APP_ID,
+                       "flags", G_APPLICATION_HANDLES_OPEN,
+                       NULL);
 }
