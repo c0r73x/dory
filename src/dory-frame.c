@@ -118,7 +118,7 @@ typedef struct
 {
   const char *action;    /* action name without "frame." */
   const char *target;    /* string parameter or NULL */
-  const char *accels[3]; /* the first one is shown in menus */
+  const char *accels[4]; /* the first one is shown in menus */
 } FrameAccel;
 
 static const FrameAccel frame_accels[] = {
@@ -133,9 +133,9 @@ static const FrameAccel frame_accels[] = {
   { "show-hidden", NULL, { "<Control>h" } },
   { "bookmark", NULL, { "<Control>d" } },
   { "reload", NULL, { "F5", "<Control>r" } },
-  { "back", NULL, { "<Alt>Left", "XF86Back" } },
+  { "back", NULL, { "<Alt>Left", "XF86Back", "BackSpace" } },
   { "forward", NULL, { "<Alt>Right", "XF86Forward" } },
-  { "up", NULL, { "<Alt>Up", "BackSpace" } },
+  { "up", NULL, { "<Alt>Up" } },
   { "home", NULL, { "<Alt>Home" } },
   { "location", NULL, { "<Control>l" } },
   { "search", NULL, { "<Control>f" } },
@@ -555,6 +555,62 @@ dory_frame_set_folder (DoryFrame *self, GFile *dir)
     g_cancellable_cancel (self->location_cancel);
   g_clear_object (&self->location_cancel);
   navigate (self, place_new (dir), NULL);
+}
+
+/* Worker thread: the nearest ancestor of the task data that is still a
+ * folder (the root at worst). */
+static void
+existing_ancestor_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
+{
+  g_autoptr (GFile) dir = g_file_get_parent (task_data);
+
+  while (dir != NULL
+         && g_file_query_file_type (dir, G_FILE_QUERY_INFO_NONE, cancellable) != G_FILE_TYPE_DIRECTORY
+         && !g_cancellable_is_cancelled (cancellable))
+    {
+      GFile *parent = g_file_get_parent (dir);
+      if (parent == NULL)
+        break;      /* the root of a gone mount: keep it, the listing says why */
+      g_object_unref (dir);
+      dir = parent;
+    }
+  if (dir == NULL)
+    dir = g_object_ref (task_data);
+  g_task_return_pointer (task, g_steal_pointer (&dir), g_object_unref);
+}
+
+static void
+on_existing_ancestor (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  DoryFrame *self = DORY_FRAME (source);
+  GFile *gone = g_task_get_task_data (G_TASK (result));
+  g_autoptr (GFile) dir = g_task_propagate_pointer (G_TASK (result), NULL);
+
+  if (dir == NULL)
+    return;     /* cancelled: the user went somewhere else first */
+  g_clear_object (&self->location_cancel);
+  /* Only if still showing the gone folder (not after Back, say). */
+  if (!self->searching && self->current && g_file_equal (self->current->dir, gone))
+    navigate (self, place_new (dir), NULL);
+}
+
+/* The folder on show was deleted or unmounted: go up to one that exists. */
+static void
+on_browser_location_gone (DoryBrowser *browser, gpointer user_data)
+{
+  DoryFrame *self = user_data;
+
+  if (self->searching || !self->current)
+    return;
+  if (self->location_cancel)
+    g_cancellable_cancel (self->location_cancel);
+  g_clear_object (&self->location_cancel);
+  self->location_cancel = g_cancellable_new ();
+
+  g_autoptr (GTask) task = g_task_new (self, self->location_cancel, on_existing_ancestor, NULL);
+  g_task_set_task_data (task, g_object_ref (self->current->dir), g_object_unref);
+  g_task_set_return_on_cancel (task, TRUE);
+  g_task_run_in_thread (task, existing_ancestor_thread);
 }
 
 GFile *
@@ -1825,6 +1881,7 @@ dory_frame_init (DoryFrame *self)
   g_signal_connect (self->browser, "file-activated", G_CALLBACK (on_browser_file_activated), self);
   g_signal_connect (self->browser, "selection-changed", G_CALLBACK (on_browser_selection_changed), self);
   g_signal_connect (self->browser, "items-changed", G_CALLBACK (on_browser_items_changed), self);
+  g_signal_connect (self->browser, "location-gone", G_CALLBACK (on_browser_location_gone), self);
   g_signal_connect (self->browser, "popup-menu", G_CALLBACK (on_browser_popup), self);
   g_signal_connect (self->browser, "notify::sort-column", G_CALLBACK (on_browser_sort_changed), self);
   g_signal_connect (self->browser, "notify::sort-descending", G_CALLBACK (on_browser_sort_changed), self);

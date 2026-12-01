@@ -77,10 +77,12 @@ dory_deps_check (GDBusConnection *session_bus)
     g_ptr_array_add (lines, g_strdup ("lsblk: drives are not listed in the sidebar"));
   if (!have ("udisksctl"))
     g_ptr_array_add (lines, g_strdup ("udisksctl: drives cannot be mounted, unmounted or ejected"));
-  if (!fd && !locate)
-    g_ptr_array_add (lines, g_strdup ("fd (or fdfind) and locate: search finds nothing"));
-  else if (!fd)
+  if (!fd && locate)
     g_ptr_array_add (lines, g_strdup ("fd (or fdfind): search uses the locate database, which can be out of date"));
+  else if (!fd && have ("find"))
+    g_ptr_array_add (lines, g_strdup ("fd (or fdfind) and locate: search uses find, which is slower"));
+  else if (!fd)
+    g_ptr_array_add (lines, g_strdup ("fd (or fdfind), locate and find: search finds nothing"));
   if (!have ("exiv2"))
     g_ptr_array_add (lines, g_strdup ("exiv2: no photo details (EXIF) in the preview"));
   if (!have ("ffprobe"))

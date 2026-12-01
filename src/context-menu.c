@@ -303,45 +303,398 @@ dory_open_with_app (GtkWindow *parent, GList *files, const char *desktop_id)
 /* "Open With" dialog                                                   */
 /* ------------------------------------------------------------------ */
 
+/* GTK's app chooser lists every desktop entry in its "all" view, hidden
+ * ones too: Krita alone installs some twenty NoDisplay entries, one per
+ * format.  This list shows the apps for the file's type first (hidden
+ * ones included: they are what claims the type), then the visible apps,
+ * with entries that run the same command listed once.  A custom command
+ * covers programs that have no desktop entry. */
+
 typedef struct
 {
-  GList *files;      /* GFile*, owned */
-  GtkWidget *check;  /* "Set as default" */
-} OpenWithData;
+  GtkWindow *window;
+  GList *files;              /* GFile*, owned */
+  char *content_type;        /* of the first file; NULL if unknown */
+  GtkWidget *search;
+  GtkWidget *list;           /* GtkListBox of app rows */
+  GtkWidget *command;        /* custom command entry */
+  GtkWidget *check;          /* "Set as default" */
+  GtkWidget *open_button;
+  char *filter;              /* casefolded search text */
+  int n_recommended;         /* rows before the "all apps" header */
+} OpenWith;
+
+#define OPEN_WITH_KEY "dory-open-with"
+#define ROW_APP_KEY "dory-app"
+#define ROW_TEXT_KEY "dory-search-text"
 
 static void
-open_with_data_free (OpenWithData *data)
+open_with_free (OpenWith *ow)
 {
-  dory_file_list_free (data->files);
-  g_free (data);
+  dory_file_list_free (ow->files);
+  g_free (ow->content_type);
+  g_free (ow->filter);
+  g_free (ow);
 }
 
-G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+/* Entries running the same program with the same arguments are one app
+ * (Krita's per-format entries); field codes do not tell them apart. */
+static char *
+app_dedup_key (GAppInfo *app)
+{
+  const char *cmd = g_app_info_get_commandline (app);
+
+  if (cmd == NULL)
+    return g_strdup (g_app_info_get_id (app));
+  GString *key = g_string_new (NULL);
+  for (const char *p = cmd; *p != '\0'; p++)
+    {
+      if (p[0] == '%' && p[1] != '\0')
+        {
+          p++;
+          continue;
+        }
+      g_string_append_c (key, *p);
+    }
+  g_strstrip (key->str);
+  return g_string_free (key, FALSE);
+}
+
+static GtkWidget *
+app_row_new (GAppInfo *app)
+{
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+  GIcon *icon = g_app_info_get_icon (app);
+  GtkWidget *image = icon ? gtk_image_new_from_gicon (icon)
+                          : gtk_image_new_from_icon_name ("application-x-executable");
+  GtkWidget *label = gtk_label_new (g_app_info_get_name (app));
+  GtkWidget *row = gtk_list_box_row_new ();
+
+  gtk_image_set_pixel_size (GTK_IMAGE (image), 24);
+  gtk_label_set_xalign (GTK_LABEL (label), 0);
+  gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
+  gtk_widget_set_hexpand (label, TRUE);
+  gtk_box_append (GTK_BOX (box), image);
+  gtk_box_append (GTK_BOX (box), label);
+  gtk_widget_set_margin_start (box, 6);
+  gtk_widget_set_margin_end (box, 6);
+  gtk_widget_set_margin_top (box, 4);
+  gtk_widget_set_margin_bottom (box, 4);
+  gtk_list_box_row_set_child (GTK_LIST_BOX_ROW (row), box);
+
+  const char *exe = g_app_info_get_executable (app);
+  g_autofree char *text = g_strjoin (" ", g_app_info_get_name (app),
+                                     g_app_info_get_id (app) ? g_app_info_get_id (app) : "",
+                                     exe ? exe : "", NULL);
+  g_object_set_data_full (G_OBJECT (row), ROW_TEXT_KEY, g_utf8_casefold (text, -1), g_free);
+  g_object_set_data_full (G_OBJECT (row), ROW_APP_KEY, g_object_ref (app), g_object_unref);
+  if (exe != NULL)
+    gtk_widget_set_tooltip_text (row, g_app_info_get_commandline (app));
+  return row;
+}
+
+/* Appends the apps not listed yet; returns how many. */
+static int
+add_apps (OpenWith *ow, GHashTable *seen, GList *apps, gboolean visible_only)
+{
+  int n = 0;
+
+  for (GList *l = apps; l != NULL; l = l->next)
+    {
+      GAppInfo *app = l->data;
+      if (visible_only && !g_app_info_should_show (app))
+        continue;
+      char *key = app_dedup_key (app);
+      if (key == NULL || !g_hash_table_add (seen, key))
+        continue;
+      gtk_list_box_append (GTK_LIST_BOX (ow->list), app_row_new (app));
+      n++;
+    }
+  return n;
+}
+
+static int
+compare_app_names (gconstpointer a, gconstpointer b)
+{
+  return g_utf8_collate (g_app_info_get_name ((GAppInfo *) a), g_app_info_get_name ((GAppInfo *) b));
+}
 
 static void
-on_open_with_response (GtkDialog *dialog, int response, gpointer user_data)
+open_with_header (GtkListBoxRow *row, GtkListBoxRow *before, gpointer user_data)
 {
-  OpenWithData *data = user_data;
-  GtkWindow *parent = gtk_window_get_transient_for (GTK_WINDOW (dialog));
+  OpenWith *ow = user_data;
+  int index = gtk_list_box_row_get_index (row);
+  const char *title = NULL;
 
-  if (response == GTK_RESPONSE_OK)
+  if (index == 0 && ow->n_recommended > 0)
+    title = "Recommended";
+  else if (index == ow->n_recommended)
+    title = "All Applications";
+  if (title == NULL)
     {
-      g_autoptr (GAppInfo) app = gtk_app_chooser_get_app_info (GTK_APP_CHOOSER (dialog));
-
-      if (app != NULL)
-        {
-          if (gtk_check_button_get_active (GTK_CHECK_BUTTON (data->check)))
-            {
-              g_autofree char *type = gtk_app_chooser_get_content_type (GTK_APP_CHOOSER (dialog));
-              g_autoptr (GError) error = NULL;
-
-              if (type != NULL && !g_app_info_set_as_default_for_type (app, type, &error))
-                dory_show_error (parent, "Could not set the default application", error);
-            }
-          launch_app (parent, app, data->files);
-        }
+      gtk_list_box_row_set_header (row, NULL);
+      return;
     }
-  gtk_window_destroy (GTK_WINDOW (dialog));
+  GtkWidget *label = gtk_label_new (title);
+  gtk_label_set_xalign (GTK_LABEL (label), 0);
+  gtk_widget_add_css_class (label, "heading");
+  gtk_widget_set_margin_start (label, 6);
+  gtk_widget_set_margin_top (label, index == 0 ? 4 : 12);
+  gtk_widget_set_margin_bottom (label, 4);
+  gtk_list_box_row_set_header (row, label);
+}
+
+static gboolean
+open_with_filter (GtkListBoxRow *row, gpointer user_data)
+{
+  OpenWith *ow = user_data;
+  const char *text = g_object_get_data (G_OBJECT (row), ROW_TEXT_KEY);
+
+  return ow->filter == NULL || (text != NULL && strstr (text, ow->filter) != NULL);
+}
+
+static GAppInfo *
+open_with_selected_app (OpenWith *ow)
+{
+  GtkListBoxRow *row = gtk_list_box_get_selected_row (GTK_LIST_BOX (ow->list));
+
+  return row && gtk_widget_get_child_visible (GTK_WIDGET (row))
+           ? g_object_get_data (G_OBJECT (row), ROW_APP_KEY) : NULL;
+}
+
+static void
+open_with_update (OpenWith *ow)
+{
+  const char *command = gtk_editable_get_text (GTK_EDITABLE (ow->command));
+  gboolean custom = command[0] != '\0';
+
+  gtk_widget_set_sensitive (ow->list, !custom);
+  gtk_widget_set_sensitive (ow->search, !custom);
+  gtk_widget_set_sensitive (ow->open_button, custom || open_with_selected_app (ow) != NULL);
+}
+
+static void
+open_with_open (OpenWith *ow)
+{
+  const char *command = gtk_editable_get_text (GTK_EDITABLE (ow->command));
+  g_autoptr (GAppInfo) app = NULL;
+  g_autoptr (GError) error = NULL;
+  GtkWindow *parent = gtk_window_get_transient_for (ow->window);
+
+  if (command[0] != '\0')
+    {
+      /* GIO splits the command like a shell would, but runs no shell, and
+       * adds the files at the end. */
+      g_auto (GStrv) argv = NULL;
+      if (!g_shell_parse_argv (command, NULL, &argv, &error))
+        {
+          dory_show_error (ow->window, "Could not run the command", error);
+          return;
+        }
+      g_autofree char *name = g_path_get_basename (argv[0]);
+      app = g_app_info_create_from_commandline (command, name, G_APP_INFO_CREATE_NONE, &error);
+    }
+  else if (open_with_selected_app (ow) != NULL)
+    app = g_object_ref (open_with_selected_app (ow));
+  if (app == NULL)
+    {
+      if (error != NULL)
+        dory_show_error (ow->window, "Could not run the command", error);
+      return;
+    }
+
+  /* Remember the choice, as other file managers do: the default if asked,
+   * else "last used", which lists it under Open With from now on. */
+  if (ow->content_type != NULL)
+    {
+      g_autoptr (GError) assoc_error = NULL;
+      gboolean as_default = gtk_check_button_get_active (GTK_CHECK_BUTTON (ow->check));
+      gboolean ok = as_default
+                      ? g_app_info_set_as_default_for_type (app, ow->content_type, &assoc_error)
+                      : g_app_info_set_as_last_used_for_type (app, ow->content_type, &assoc_error);
+      if (!ok && as_default)
+        dory_show_error (parent, "Could not set the default application", assoc_error);
+      else if (!ok)
+        g_debug ("Could not remember the application: %s", assoc_error->message);
+    }
+
+  GList *files = g_steal_pointer (&ow->files);
+  g_object_ref (parent);
+  gtk_window_destroy (ow->window);   /* frees ow */
+  launch_app (parent, app, files);
+  dory_file_list_free (files);
+  g_object_unref (parent);
+}
+
+static void on_open_with_row_activated (GtkListBox *box, GtkListBoxRow *row, gpointer user_data) { open_with_open (user_data); }
+static void on_open_with_open_clicked (GtkButton *button, gpointer user_data) { open_with_open (user_data); }
+static void on_open_with_cancel_clicked (GtkButton *button, gpointer user_data) { gtk_window_destroy (((OpenWith *) user_data)->window); }
+static void on_open_with_selected (GtkListBox *box, GtkListBoxRow *row, gpointer user_data) { open_with_update (user_data); }
+static void on_open_with_command_changed (GtkEditable *editable, gpointer user_data) { open_with_update (user_data); }
+static void on_open_with_command_activate (GtkEntry *entry, gpointer user_data) { open_with_open (user_data); }
+
+static void
+on_open_with_search_changed (GtkSearchEntry *entry, gpointer user_data)
+{
+  OpenWith *ow = user_data;
+  const char *text = gtk_editable_get_text (GTK_EDITABLE (entry));
+
+  g_clear_pointer (&ow->filter, g_free);
+  if (text[0] != '\0')
+    ow->filter = g_utf8_casefold (text, -1);
+  gtk_list_box_invalidate_filter (GTK_LIST_BOX (ow->list));
+
+  /* Keep a visible row selected so Enter opens something. */
+  GtkListBoxRow *selected = gtk_list_box_get_selected_row (GTK_LIST_BOX (ow->list));
+  if (selected == NULL || !open_with_filter (selected, ow))
+    {
+      GtkListBoxRow *first = NULL;
+      for (int i = 0; (first = gtk_list_box_get_row_at_index (GTK_LIST_BOX (ow->list), i)); i++)
+        if (open_with_filter (first, ow))
+          break;
+      gtk_list_box_select_row (GTK_LIST_BOX (ow->list), first);
+    }
+  open_with_update (ow);
+}
+
+static void
+on_open_with_search_activate (GtkSearchEntry *entry, gpointer user_data)
+{
+  OpenWith *ow = user_data;
+
+  if (open_with_selected_app (ow) != NULL)
+    open_with_open (ow);
+}
+
+static void
+open_with_present (GtkWindow *parent, GList *files, const char *content_type)
+{
+  OpenWith *ow = g_new0 (OpenWith, 1);
+  GtkWidget *window = gtk_window_new ();
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 8);
+  GtkWidget *scroll = gtk_scrolled_window_new ();
+  GtkWidget *buttons = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+  GtkWidget *cancel = gtk_button_new_with_mnemonic ("_Cancel");
+  GtkEventController *shortcuts = gtk_shortcut_controller_new ();
+  g_autoptr (GHashTable) seen = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+
+  ow->window = GTK_WINDOW (window);
+  ow->files = files;
+  ow->content_type = g_strdup (content_type);
+
+  gtk_window_set_title (ow->window, "Open With");
+  gtk_window_set_modal (ow->window, TRUE);
+  gtk_window_set_transient_for (ow->window, parent);
+  gtk_window_set_destroy_with_parent (ow->window, TRUE);
+  gtk_window_set_default_size (ow->window, 420, 560);
+
+  gtk_widget_set_margin_start (box, 12);
+  gtk_widget_set_margin_end (box, 12);
+  gtk_widget_set_margin_top (box, 12);
+  gtk_widget_set_margin_bottom (box, 12);
+
+  ow->search = gtk_search_entry_new ();
+  gtk_search_entry_set_placeholder_text (GTK_SEARCH_ENTRY (ow->search), "Search applications");
+  gtk_box_append (GTK_BOX (box), ow->search);
+
+  ow->list = gtk_list_box_new ();
+  gtk_list_box_set_selection_mode (GTK_LIST_BOX (ow->list), GTK_SELECTION_BROWSE);
+  gtk_list_box_set_activate_on_single_click (GTK_LIST_BOX (ow->list), FALSE);
+  gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), ow->list);
+  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_has_frame (GTK_SCROLLED_WINDOW (scroll), TRUE);
+  gtk_widget_set_vexpand (scroll, TRUE);
+  gtk_box_append (GTK_BOX (box), scroll);
+
+  /* Apps for the type: default, then recommended, then fallback ones (for
+   * a parent type), hidden ones included. */
+  if (content_type != NULL)
+    {
+      GList *recommended = NULL;
+      GAppInfo *def = g_app_info_get_default_for_type (content_type, FALSE);
+      if (def != NULL)
+        recommended = g_list_append (recommended, def);
+      recommended = g_list_concat (recommended, g_app_info_get_recommended_for_type (content_type));
+      recommended = g_list_concat (recommended, g_app_info_get_fallback_for_type (content_type));
+      ow->n_recommended = add_apps (ow, seen, recommended, FALSE);
+      g_list_free_full (recommended, g_object_unref);
+    }
+  GList *all = g_list_sort (g_app_info_get_all (), compare_app_names);
+  add_apps (ow, seen, all, TRUE);
+  g_list_free_full (all, g_object_unref);
+
+  gtk_list_box_set_header_func (GTK_LIST_BOX (ow->list), open_with_header, ow, NULL);
+  gtk_list_box_set_filter_func (GTK_LIST_BOX (ow->list), open_with_filter, ow, NULL);
+  gtk_list_box_select_row (GTK_LIST_BOX (ow->list),
+                           gtk_list_box_get_row_at_index (GTK_LIST_BOX (ow->list), 0));
+
+  ow->command = gtk_entry_new ();
+  gtk_entry_set_placeholder_text (GTK_ENTRY (ow->command), "Or a custom command, without the file name");
+  gtk_widget_set_tooltip_text (ow->command,
+                               "The files are added at the end. No shell is used: "
+                               "pipes and redirections do not work.");
+  gtk_box_append (GTK_BOX (box), ow->command);
+
+  g_autofree char *description = content_type ? g_content_type_get_description (content_type) : NULL;
+  g_autofree char *check_label = g_strdup_printf ("Always use for “%s” files",
+                                                  description ? description : "these");
+  ow->check = gtk_check_button_new_with_label (check_label);
+  gtk_widget_set_sensitive (ow->check, content_type != NULL);
+  gtk_box_append (GTK_BOX (box), ow->check);
+
+  ow->open_button = gtk_button_new_with_mnemonic ("_Open");
+  gtk_widget_add_css_class (ow->open_button, "suggested-action");
+  gtk_widget_set_halign (buttons, GTK_ALIGN_END);
+  gtk_widget_set_margin_top (buttons, 6);
+  gtk_box_append (GTK_BOX (buttons), cancel);
+  gtk_box_append (GTK_BOX (buttons), ow->open_button);
+  gtk_box_append (GTK_BOX (box), buttons);
+
+  gtk_window_set_child (ow->window, box);
+  gtk_window_set_focus (ow->window, ow->search);
+
+  gtk_shortcut_controller_add_shortcut (GTK_SHORTCUT_CONTROLLER (shortcuts),
+                                        gtk_shortcut_new (gtk_keyval_trigger_new (GDK_KEY_Escape, 0),
+                                                          gtk_named_action_new ("window.close")));
+  gtk_widget_add_controller (window, shortcuts);
+  gtk_search_entry_set_key_capture_widget (GTK_SEARCH_ENTRY (ow->search), ow->list);
+
+  g_object_set_data_full (G_OBJECT (window), OPEN_WITH_KEY, ow, (GDestroyNotify) open_with_free);
+  g_signal_connect (ow->search, "search-changed", G_CALLBACK (on_open_with_search_changed), ow);
+  g_signal_connect (ow->search, "activate", G_CALLBACK (on_open_with_search_activate), ow);
+  g_signal_connect (ow->list, "row-activated", G_CALLBACK (on_open_with_row_activated), ow);
+  g_signal_connect (ow->list, "row-selected", G_CALLBACK (on_open_with_selected), ow);
+  g_signal_connect (ow->command, "changed", G_CALLBACK (on_open_with_command_changed), ow);
+  g_signal_connect (ow->command, "activate", G_CALLBACK (on_open_with_command_activate), ow);
+  g_signal_connect (ow->open_button, "clicked", G_CALLBACK (on_open_with_open_clicked), ow);
+  g_signal_connect (cancel, "clicked", G_CALLBACK (on_open_with_cancel_clicked), ow);
+
+  open_with_update (ow);
+  gtk_window_present (ow->window);
+}
+
+typedef struct
+{
+  GtkWindow *parent;   /* weak: cleared if the window goes first */
+  GList *files;
+} OpenWithQuery;
+
+static void
+on_open_with_type (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  OpenWithQuery *q = user_data;
+  g_autoptr (GFileInfo) info = g_file_query_info_finish (G_FILE (source), result, NULL);
+  const char *type = NULL;
+
+  if (info != NULL)
+    type = g_file_info_get_content_type (info);
+  if (q->parent != NULL)
+    {
+      g_object_remove_weak_pointer (G_OBJECT (q->parent), (gpointer *) &q->parent);
+      open_with_present (q->parent, g_steal_pointer (&q->files), type);
+    }
+  dory_file_list_free (q->files);
+  g_free (q);
 }
 
 void
@@ -350,28 +703,16 @@ dory_open_with_dialog (GtkWindow *parent, GList *files)
   if (files == NULL)
     return;
 
-  OpenWithData *data = g_new0 (OpenWithData, 1);
-  data->files = dory_file_list_copy (files);
-
-  GtkWidget *dialog = gtk_app_chooser_dialog_new (parent,
-                                                  GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-                                                  files->data);
-  GtkWidget *content = gtk_dialog_get_content_area (GTK_DIALOG (dialog));
-
-  data->check = gtk_check_button_new_with_label ("Set as default for this file type");
-  gtk_widget_set_margin_start (data->check, 12);
-  gtk_widget_set_margin_end (data->check, 12);
-  gtk_widget_set_margin_top (data->check, 6);
-  gtk_widget_set_margin_bottom (data->check, 6);
-  gtk_box_append (GTK_BOX (content), data->check);
-
-  g_object_set_data_full (G_OBJECT (dialog), "dory-open-with", data,
-                          (GDestroyNotify) open_with_data_free);
-  g_signal_connect (dialog, "response", G_CALLBACK (on_open_with_response), data);
-  gtk_window_present (GTK_WINDOW (dialog));
+  /* The type comes from the file, off the main thread. */
+  OpenWithQuery *q = g_new0 (OpenWithQuery, 1);
+  q->parent = parent;
+  if (parent != NULL)
+    g_object_add_weak_pointer (G_OBJECT (parent), (gpointer *) &q->parent);
+  q->files = dory_file_list_copy (files);
+  g_file_query_info_async (files->data, G_FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
+                           G_FILE_QUERY_INFO_NONE, G_PRIORITY_DEFAULT, NULL,
+                           on_open_with_type, q);
 }
-
-G_GNUC_END_IGNORE_DEPRECATIONS
 
 /* ------------------------------------------------------------------ */
 /* Rename / new folder prompt                                           */

@@ -17,6 +17,7 @@ static const int grid_icon_sizes[N_ZOOM] = { 48, 64, 96, 128, 192 };
 #define LIST_THUMB_MIN 32
 
 #define ATTR_COLLATE_KEY "dory::collate-key"
+#define CHANGED_DELAY 250   /* ms: batch in-place file changes */
 
 typedef enum
 {
@@ -52,6 +53,7 @@ enum
   SIG_SELECTION_CHANGED,
   SIG_POPUP_MENU,
   SIG_ITEMS_CHANGED,
+  SIG_LOCATION_GONE,
   N_SIGNALS
 };
 static guint signals[N_SIGNALS];
@@ -77,6 +79,13 @@ struct _DoryBrowser
   GFile *dir;
   DoryBrowserKind kind;
   GtkDirectoryList *dir_list;   /* set while kind == DIRECTORY */
+  GFileMonitor *dir_monitor;    /* dir_list's folder: gone, or a file changed */
+  /* Files changed in place (GtkDirectoryList only sees adds and removes):
+   * a set of GFile, flushed by changed_timeout, re-queried under
+   * changed_cancel. */
+  GHashTable *changed_files;
+  guint changed_timeout;
+  GCancellable *changed_cancel;
   GListModel *source;           /* dir_list or the items given to set_items */
   GtkFilterListModel *filter_model;
   GtkCustomFilter *hidden_filter;
@@ -360,6 +369,100 @@ name_cell_setup (GtkSignalListItemFactory *factory, GObject *object, gpointer us
   dory_dnd_add_drag_source (box, drag_files, self);
 }
 
+/* Holds a grid name label at its text width, centred at a whole-pixel
+ * offset and wrapped only when the cell is narrower.  A label stretched
+ * over the cell centres its text itself, at half pixels whenever the two
+ * widths differ by an odd number, which smears pixel fonts; and GTK's own
+ * centring of a wrapping label picks the narrowest width that fits, which
+ * wraps short names. */
+static int
+name_width (GtkWidget *label, int available)
+{
+  /* The label's natural width is a guess when it wraps; this is the
+   * text's real one-line width. */
+  g_autoptr (PangoLayout) layout = gtk_widget_create_pango_layout (label, gtk_label_get_text (GTK_LABEL (label)));
+  int text = 0;
+  int min = 0;
+
+  pango_layout_get_pixel_size (layout, &text, NULL);
+  gtk_widget_measure (label, GTK_ORIENTATION_HORIZONTAL, -1, &min, NULL, NULL, NULL);
+  return MIN (MAX (text, min), available);
+}
+
+static void
+name_holder_measure (GtkWidget *widget, GtkOrientation orientation, int for_size,
+                     int *minimum, int *natural, int *minimum_baseline, int *natural_baseline)
+{
+  GtkWidget *label = gtk_widget_get_first_child (widget);
+
+  if (orientation == GTK_ORIENTATION_HORIZONTAL)
+    {
+      /* Never ask for more than the minimum: the cell sets the width. */
+      gtk_widget_measure (label, orientation, -1, minimum, NULL, NULL, NULL);
+      *natural = *minimum;
+      return;
+    }
+  int width = for_size < 0 ? -1 : name_width (label, for_size);
+  gtk_widget_measure (label, orientation, width, minimum, natural, NULL, NULL);
+}
+
+static void
+name_holder_allocate (GtkWidget *widget, int width, int height, int baseline)
+{
+  GtkWidget *label = gtk_widget_get_first_child (widget);
+  int w = name_width (label, width);
+  int h = 0;
+
+  gtk_widget_measure (label, GTK_ORIENTATION_VERTICAL, w, NULL, &h, NULL, NULL);
+  gtk_widget_size_allocate (label, &(GtkAllocation) { (width - w) / 2, 0, w, MIN (h, height) }, -1);
+}
+
+/* Its own type, not a GtkBox: themes style boxes (padding), and this one
+ * must give the label the whole cell width. */
+#define DORY_TYPE_NAME_HOLDER (dory_name_holder_get_type ())
+G_DECLARE_FINAL_TYPE (DoryNameHolder, dory_name_holder, DORY, NAME_HOLDER, GtkWidget)
+
+struct _DoryNameHolder
+{
+  GtkWidget parent_instance;
+};
+
+G_DEFINE_FINAL_TYPE (DoryNameHolder, dory_name_holder, GTK_TYPE_WIDGET)
+
+static void
+dory_name_holder_dispose (GObject *object)
+{
+  GtkWidget *child;
+
+  while ((child = gtk_widget_get_first_child (GTK_WIDGET (object))))
+    gtk_widget_unparent (child);
+  G_OBJECT_CLASS (dory_name_holder_parent_class)->dispose (object);
+}
+
+static void
+dory_name_holder_class_init (DoryNameHolderClass *klass)
+{
+  G_OBJECT_CLASS (klass)->dispose = dory_name_holder_dispose;
+  gtk_widget_class_set_css_name (GTK_WIDGET_CLASS (klass), "dory-name");
+}
+
+static void
+dory_name_holder_init (DoryNameHolder *self)
+{
+  gtk_widget_set_layout_manager (GTK_WIDGET (self),
+                                 gtk_custom_layout_new (NULL, name_holder_measure,
+                                                        name_holder_allocate));
+}
+
+static GtkWidget *
+name_holder_new (GtkWidget *label)
+{
+  GtkWidget *holder = g_object_new (DORY_TYPE_NAME_HOLDER, NULL);
+
+  gtk_widget_set_parent (label, holder);
+  return holder;
+}
+
 static void
 grid_cell_setup (GtkSignalListItemFactory *factory, GObject *object, gpointer user_data)
 {
@@ -379,11 +482,16 @@ grid_cell_setup (GtkSignalListItemFactory *factory, GObject *object, gpointer us
   gtk_label_set_lines (GTK_LABEL (cell->label), 3);
   gtk_label_set_ellipsize (GTK_LABEL (cell->label), PANGO_ELLIPSIZE_END);
   gtk_label_set_justify (GTK_LABEL (cell->label), GTK_JUSTIFY_CENTER);
-  gtk_label_set_max_width_chars (GTK_LABEL (cell->label), 1);
-  gtk_widget_set_size_request (box, MAX (cell->icon_size + 24, 96), -1);
+  /* Names break between characters, never with an inserted hyphen. */
+  PangoAttrList *attrs = pango_attr_list_new ();
+  pango_attr_list_insert (attrs, pango_attr_insert_hyphens_new (FALSE));
+  gtk_label_set_attributes (GTK_LABEL (cell->label), attrs);
+  pango_attr_list_unref (attrs);
+  int width = MAX (cell->icon_size + 24, 112);
+  gtk_widget_set_size_request (box, width, -1);
   gtk_widget_set_valign (box, GTK_ALIGN_START);
   gtk_box_append (GTK_BOX (box), cell->image);
-  gtk_box_append (GTK_BOX (box), cell->label);
+  gtk_box_append (GTK_BOX (box), name_holder_new (cell->label));
   cell_setup_common (self, item, box, cell);
   dory_dnd_add_drag_source (box, drag_files, self);
 }
@@ -419,6 +527,7 @@ cell_bind (GtkSignalListItemFactory *factory, GObject *object, gpointer user_dat
 
   if (!info)
     return;
+  g_hash_table_add (self->bound_cells, root);
 
   g_autofree char *text = cell_text (cell->column, info);
   gtk_label_set_text (GTK_LABEL (cell->label), text);
@@ -431,10 +540,7 @@ cell_bind (GtkSignalListItemFactory *factory, GObject *object, gpointer user_dat
     }
 
   if (cell->column == COL_NAME)
-    {
-      cell_update_classes (cell, root, info);
-      g_hash_table_add (self->bound_cells, root);
-    }
+    cell_update_classes (cell, root, info);
 }
 
 static void
@@ -509,7 +615,7 @@ refresh_cut_idle (gpointer user_data)
     {
       GtkWidget *root = key;
       Cell *cell = cell_get (root);
-      if (cell)
+      if (cell && cell->column == COL_NAME)
         cell_update_classes (cell, root, cell_get_info (cell));
     }
   return G_SOURCE_REMOVE;
@@ -1255,8 +1361,121 @@ build_selection_model (DoryBrowser *self)
 }
 
 static void
+clear_dir_monitor (DoryBrowser *self)
+{
+  if (self->dir_monitor)
+    {
+      g_signal_handlers_disconnect_by_data (self->dir_monitor, self);
+      g_file_monitor_cancel (self->dir_monitor);
+      g_clear_object (&self->dir_monitor);
+    }
+  g_clear_handle_id (&self->changed_timeout, g_source_remove);
+  if (self->changed_cancel)
+    g_cancellable_cancel (self->changed_cancel);
+  g_clear_object (&self->changed_cancel);
+  if (self->changed_files)
+    g_hash_table_remove_all (self->changed_files);
+}
+
+typedef struct
+{
+  DoryBrowser *self;          /* not a ref: valid while cancellable is not cancelled */
+  GCancellable *cancellable;
+  GFileInfo *info;            /* the listed item, updated in place */
+} Refresh;
+
+static void
+refresh_free (Refresh *r)
+{
+  g_object_unref (r->cancellable);
+  g_object_unref (r->info);
+  g_free (r);
+}
+
+static void
+on_changed_info (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  Refresh *r = user_data;
+  g_autoptr (GFileInfo) fresh = g_file_query_info_finish (G_FILE (source), result, NULL);
+  DoryBrowser *self = r->self;
+
+  /* NULL: gone again, and the listing removes it itself. */
+  if (fresh == NULL || g_cancellable_is_cancelled (r->cancellable))
+    {
+      refresh_free (r);
+      return;
+    }
+
+  /* copy_into() clears the target first: keep the item's GFile, which
+   * GtkDirectoryList set; the cached collate key is rebuilt on demand. */
+  g_autoptr (GFile) file = g_object_ref (dory_info_get_file (r->info));
+  g_file_info_copy_into (fresh, r->info);
+  dory_info_set_file (r->info, file);
+
+  /* Rebind the visible cells that show it (GtkDirectoryList cannot say
+   * an item changed). */
+  gboolean selected = FALSE;
+  g_autoptr (GPtrArray) roots = g_hash_table_get_keys_as_ptr_array (self->bound_cells);
+  for (guint i = 0; i < roots->len; i++)
+    {
+      Cell *cell = cell_get (g_ptr_array_index (roots, i));
+      if (!cell || cell_get_info (cell) != r->info)
+        continue;
+      if (cell->thumb_cancel)
+        g_cancellable_cancel (cell->thumb_cancel);
+      cell_bind (NULL, G_OBJECT (cell->item), self);
+      selected |= gtk_list_item_get_selected (cell->item);
+    }
+
+  if (g_strcmp0 (self->sort_column, "name") != 0)
+    {
+      GtkSorter *sorter = gtk_sort_list_model_get_sorter (self->sort_model);
+      if (sorter)
+        gtk_sorter_changed (sorter, GTK_SORTER_CHANGE_DIFFERENT);
+    }
+  schedule_status (self);
+  if (selected)
+    g_signal_emit (self, signals[SIG_SELECTION_CHANGED], 0);   /* the preview */
+  refresh_free (r);
+}
+
+static gboolean
+flush_changed_cb (gpointer user_data)
+{
+  DoryBrowser *self = user_data;
+
+  self->changed_timeout = 0;
+  if (!self->dir_list)
+    return G_SOURCE_REMOVE;
+  if (!self->changed_cancel)
+    self->changed_cancel = g_cancellable_new ();
+
+  /* One pass over the listing for the whole batch. */
+  GListModel *model = G_LIST_MODEL (self->dir_list);
+  guint n = g_list_model_get_n_items (model);
+  for (guint i = 0; i < n && g_hash_table_size (self->changed_files) > 0; i++)
+    {
+      g_autoptr (GFileInfo) info = g_list_model_get_item (model, i);
+      GFile *file = dory_info_get_file (info);
+      if (!file || !g_hash_table_remove (self->changed_files, file))
+        continue;
+
+      Refresh *r = g_new0 (Refresh, 1);
+      r->self = self;
+      r->cancellable = g_object_ref (self->changed_cancel);
+      r->info = g_object_ref (info);
+      g_file_query_info_async (file, DORY_FILE_ATTRIBUTES, G_FILE_QUERY_INFO_NONE,
+                               G_PRIORITY_LOW, r->cancellable, on_changed_info, r);
+    }
+  /* Not listed (yet): the listing adds those with fresh info itself. */
+  g_hash_table_remove_all (self->changed_files);
+  return G_SOURCE_REMOVE;
+}
+
+static void
 set_source (DoryBrowser *self, GListModel *source)
 {
+  clear_dir_monitor (self);
   if (self->dir_list)
     {
       g_signal_handlers_disconnect_by_data (self->dir_list, self);
@@ -1293,6 +1512,43 @@ scroll_to_top (DoryBrowser *self)
   gtk_adjustment_set_value (adj, gtk_adjustment_get_lower (adj));
 }
 
+/* The listing follows its folder's entries; this catches the folder
+ * itself going away (deleted, or its file system unmounted). */
+static void
+on_dir_monitor_changed (GFileMonitor      *monitor,
+                        GFile             *file,
+                        GFile             *other,
+                        GFileMonitorEvent  event,
+                        gpointer           user_data)
+{
+  DoryBrowser *self = user_data;
+  GFile *dir = self->dir_list ? gtk_directory_list_get_file (self->dir_list) : NULL;
+
+  if (!dir)
+    return;
+  if (g_file_equal (file, dir))
+    {
+      if (event != G_FILE_MONITOR_EVENT_DELETED && event != G_FILE_MONITOR_EVENT_UNMOUNTED)
+        return;
+      clear_dir_monitor (self);   /* once is enough */
+      g_signal_emit (self, signals[SIG_LOCATION_GONE], 0);
+      return;
+    }
+
+  switch (event)
+    {
+    case G_FILE_MONITOR_EVENT_CHANGED:
+    case G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT:
+    case G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED:
+      g_hash_table_add (self->changed_files, g_object_ref (file));
+      if (!self->changed_timeout)
+        self->changed_timeout = g_timeout_add (CHANGED_DELAY, flush_changed_cb, self);
+      break;
+    default:
+      break;
+    }
+}
+
 static void
 load_directory (DoryBrowser *self, GFile *dir)
 {
@@ -1301,6 +1557,10 @@ load_directory (DoryBrowser *self, GFile *dir)
   gtk_directory_list_set_monitored (list, TRUE);
   set_source (self, G_LIST_MODEL (list));
   self->dir_list = list; /* takes the reference */
+  /* No error check: a folder that cannot be watched still lists. */
+  self->dir_monitor = g_file_monitor_directory (dir, G_FILE_MONITOR_NONE, NULL, NULL);
+  if (self->dir_monitor)
+    g_signal_connect (self->dir_monitor, "changed", G_CALLBACK (on_dir_monitor_changed), self);
   g_signal_connect (list, "notify::loading", G_CALLBACK (on_loading_changed), self);
   g_signal_connect (list, "notify::error", G_CALLBACK (on_loading_changed), self);
   refresh_free_space (self);
@@ -2049,6 +2309,7 @@ dory_browser_dispose (GObject *object)
     g_signal_handlers_disconnect_by_data (self->sort_model, self);
   if (self->dir_list)
     g_signal_handlers_disconnect_by_data (self->dir_list, self);
+  clear_dir_monitor (self);
   if (self->extra_filter)
     g_signal_handlers_disconnect_by_data (self->extra_filter, self);
   if (self->column_view)
@@ -2072,6 +2333,7 @@ dory_browser_dispose (GObject *object)
   g_clear_object (&self->extra_filter);
   g_clear_object (&self->dir);
   g_clear_pointer (&self->bound_cells, g_hash_table_unref);
+  g_clear_pointer (&self->changed_files, g_hash_table_unref);
 
   G_OBJECT_CLASS (dory_browser_parent_class)->dispose (object);
 }
@@ -2119,6 +2381,10 @@ dory_browser_class_init (DoryBrowserClass *klass)
   signals[SIG_ITEMS_CHANGED] =
     g_signal_new ("items-changed", G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST, 0,
                   NULL, NULL, NULL, G_TYPE_NONE, 0);
+  /* The listed folder was deleted or unmounted. */
+  signals[SIG_LOCATION_GONE] =
+    g_signal_new ("location-gone", G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST, 0,
+                  NULL, NULL, NULL, G_TYPE_NONE, 0);
 
   gtk_widget_class_set_layout_manager_type (widget_class, GTK_TYPE_BOX_LAYOUT);
   gtk_widget_class_set_css_name (widget_class, "dory-browser");
@@ -2136,6 +2402,8 @@ dory_browser_init (DoryBrowser *self)
 
   self->pending = g_hash_table_new_full (g_file_hash, (GEqualFunc) g_file_equal, g_object_unref, NULL);
   self->bound_cells = g_hash_table_new (NULL, NULL);
+  self->changed_files = g_hash_table_new_full (g_file_hash, (GEqualFunc) g_file_equal,
+                                               g_object_unref, NULL);
   self->kind = DORY_BROWSER_DIRECTORY;
   self->sort_column = g_strdup ("name");
 

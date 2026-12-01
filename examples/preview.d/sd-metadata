@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Dory preview script: Stable Diffusion generation details.
+
+Copy to ~/.config/dory/preview.d/ and make it executable.  Dory runs it
+with the file path as the only argument and the MIME type in
+$DORY_CONTENT_TYPE; every "Key<TAB>Value" line on stdout becomes a row
+in the preview pane.
+
+Reads the "parameters" text that AUTOMATIC1111, Forge and similar
+front ends write (PNG text chunk, or EXIF UserComment in JPEG and WebP,
+read with exiv2), and the "prompt" graph that ComfyUI writes into PNGs.
+Python standard library only.
+"""
+
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import zlib
+
+MAX_TEXT = 1 << 20          # ignore text chunks larger than 1 MiB
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+# "Key: value" pairs of the last parameters line; values may be quoted.
+PARAM_RE = re.compile(r'\s*([\w ][\w \-/]+):\s*("(?:\\.|[^\\"])+"|[^,]*)(?:,|$)')
+
+# Parameters worth a row, in display order (others are left out).
+SHOWN = ["Steps", "Sampler", "Schedule type", "CFG scale", "Seed", "Size",
+         "Model", "Model hash", "VAE", "Denoising strength", "Clip skip",
+         "Hires upscale", "Hires upscaler", "Version"]
+
+
+def png_text_chunks(path):
+    """Return {keyword: text} of the tEXt, zTXt and iTXt chunks."""
+    texts = {}
+    with open(path, "rb") as f:
+        if f.read(8) != PNG_SIGNATURE:
+            return texts
+        while True:
+            header = f.read(8)
+            if len(header) < 8:
+                break
+            length, kind = struct.unpack(">I4s", header)
+            if kind == b"IEND":
+                break
+            if kind not in (b"tEXt", b"zTXt", b"iTXt") or length > MAX_TEXT:
+                f.seek(length + 4, os.SEEK_CUR)     # data + CRC
+                continue
+            data = f.read(length)
+            f.seek(4, os.SEEK_CUR)
+            keyword, _, rest = data.partition(b"\0")
+            try:
+                if kind == b"tEXt":
+                    text = rest.decode("latin-1")
+                elif kind == b"zTXt":               # method byte, zlib data
+                    text = zlib.decompress(rest[1:]).decode("latin-1")
+                else:                               # iTXt
+                    compressed, rest = rest[0], rest[2:]
+                    _lang, _, rest = rest.partition(b"\0")
+                    _translated, _, rest = rest.partition(b"\0")
+                    if compressed:
+                        rest = zlib.decompress(rest)
+                    text = rest.decode("utf-8", "replace")
+            except (zlib.error, IndexError):
+                continue
+            texts[keyword.decode("latin-1")] = text
+    return texts
+
+
+def exif_user_comment(path):
+    """EXIF UserComment via exiv2, or None."""
+    try:
+        out = subprocess.run(
+            ["exiv2", "-q", "-g", "Exif.Photo.UserComment", "-Pv", path],
+            capture_output=True, timeout=10, check=False,
+        ).stdout.decode("utf-8", "replace").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.startswith("charset="):              # older exiv2 keeps the prefix
+        out = out.split(" ", 1)[1] if " " in out else ""
+    return out or None
+
+
+def one_line(text):
+    return " ".join(text.split())
+
+
+def a1111_rows(text):
+    """Rows from an AUTOMATIC1111 style "parameters" text."""
+    lines = text.strip().split("\n")
+    params = {}
+    if lines and len(PARAM_RE.findall(lines[-1])) >= 3:
+        params = {k.strip(): v.strip('"') for k, v in PARAM_RE.findall(lines.pop())}
+    prompt, negative, in_negative = [], [], False
+    for line in lines:
+        if line.startswith("Negative prompt:"):
+            in_negative = True
+            line = line[len("Negative prompt:"):]
+        (negative if in_negative else prompt).append(line)
+    rows = [("Prompt", one_line(" ".join(prompt))),
+            ("Negative prompt", one_line(" ".join(negative)))]
+    rows += [(key, params[key]) for key in SHOWN if key in params]
+    return rows
+
+
+def comfy_rows(text):
+    """Rows from a ComfyUI "prompt" graph (API format)."""
+    try:
+        graph = json.loads(text)
+    except ValueError:
+        return []
+    if not isinstance(graph, dict):
+        return []
+
+    def node_text(link):
+        # A link is [node id, output index]; follow it to the text input.
+        seen = set()
+        while isinstance(link, list) and link and str(link[0]) not in seen:
+            seen.add(str(link[0]))
+            node = graph.get(str(link[0]), {})
+            inputs = node.get("inputs", {}) if isinstance(node, dict) else {}
+            for key in ("text", "text_g", "prompt"):
+                if isinstance(inputs.get(key), str):
+                    return inputs[key]
+            link = inputs.get("conditioning") or inputs.get("text")
+        return None
+
+    rows = []
+    for node in graph.values():
+        inputs = node.get("inputs", {}) if isinstance(node, dict) else {}
+        if "sampler_name" in inputs and "positive" in inputs:
+            positive = node_text(inputs.get("positive"))
+            negative = node_text(inputs.get("negative"))
+            if positive:
+                rows.append(("Prompt", one_line(positive)))
+            if negative:
+                rows.append(("Negative prompt", one_line(negative)))
+            for key, label in (("steps", "Steps"), ("sampler_name", "Sampler"),
+                               ("scheduler", "Schedule type"), ("cfg", "CFG scale"),
+                               ("seed", "Seed"), ("noise_seed", "Seed"),
+                               ("denoise", "Denoising strength")):
+                value = inputs.get(key)
+                if isinstance(value, (int, float, str)):
+                    rows.append((label, str(value)))
+            break
+    for node in graph.values():
+        inputs = node.get("inputs", {}) if isinstance(node, dict) else {}
+        if isinstance(inputs.get("ckpt_name"), str):
+            rows.append(("Model", inputs["ckpt_name"]))
+            break
+    return rows
+
+
+def main():
+    if len(sys.argv) != 2:
+        return
+    path = sys.argv[1]
+    mime = os.environ.get("DORY_CONTENT_TYPE", "")
+
+    rows = []
+    if mime == "image/png":
+        texts = png_text_chunks(path)
+        if "parameters" in texts:
+            rows = a1111_rows(texts["parameters"])
+        elif "prompt" in texts:
+            rows = comfy_rows(texts["prompt"])
+            if not rows and "workflow" in texts:
+                rows = [("Generator", "ComfyUI")]
+    elif mime in ("image/jpeg", "image/webp"):
+        comment = exif_user_comment(path)
+        if comment and "Steps:" in comment:
+            rows = a1111_rows(comment)
+
+    for key, value in rows:
+        value = value.replace("\t", " ")
+        if value:
+            print(f"{key}\t{value}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError):
+        pass        # unreadable or odd file: no rows

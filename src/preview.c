@@ -14,8 +14,11 @@
 #include "util.h"
 
 #include <gdk-pixbuf/gdk-pixbuf.h>
+#include <signal.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define PICTURE_MAX_HEIGHT 256
 #define ICON_SIZE 128
@@ -25,7 +28,13 @@
 #define TEXT_READ_BYTES 4096
 #define TEXT_MAX_LINES 20
 #define TOOL_TIMEOUT_S 15
+#define TOOL_MAX_OUTPUT (4 * 1024 * 1024)
+#define TOOL_READ_CHUNK 65536
 #define FFPROBE_MAX_STREAMS 64
+#define SCRIPT_DIR "preview.d"
+#define SCRIPT_MAX_OUTPUT (64 * 1024)
+#define SCRIPT_MAX_ROWS 32
+#define SCRIPT_MAX_VALUE 4096
 
 /* ------------------------------------------------------------------ */
 /* Height clamp for the picture (GtkPicture is final and has no max)    */
@@ -201,6 +210,12 @@ struct _DoryPreview
   GtkWidget *grid;
   GtkWidget *keys[N_ROWS];
   GtkWidget *values[N_ROWS];
+  GPtrArray *extra;     /* labels of rows from preview.d scripts */
+  int extra_rows;
+  /* One slot per preview.d script of the current update, in name order:
+   * its rows as a GStrv of key, value, key, value, ..., or NULL while it
+   * runs or after it failed. */
+  GPtrArray *script_rows;
 
   /* State of the current update; reset by every set_files call. */
   GCancellable *cancellable;
@@ -276,6 +291,15 @@ preview_reset (DoryPreview *self)
   set_name (self, NULL);
   for (int i = 0; i < N_ROWS; i++)
     row_set (self, i, NULL);
+  if (self->extra != NULL)
+    {
+      for (guint i = 0; i < self->extra->len; i++)
+        gtk_grid_remove (GTK_GRID (self->grid), g_ptr_array_index (self->extra, i));
+      g_ptr_array_set_size (self->extra, 0);
+    }
+  self->extra_rows = 0;
+  if (self->script_rows != NULL)
+    g_ptr_array_set_size (self->script_rows, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -283,6 +307,9 @@ preview_reset (DoryPreview *self)
 /* ------------------------------------------------------------------ */
 
 typedef void (*ToolParseFunc) (DoryPreview *self, const char *output);
+
+static GtkWidget *key_label_new (void);
+static GtkWidget *value_label_new (void);
 
 /* Holds the update's cancellable; @self is only valid while that is not
  * cancelled (dispose and every new update cancel it). */
@@ -294,9 +321,17 @@ typedef struct
   GFileEnumerator *enumerator;
   guint64 count;
   GSubprocess *proc;
+  GCancellable *io_cancel;  /* the reads and the wait of a tool */
+  GByteArray *output;
+  gsize max_output;
+  char *name;               /* a preview.d script's file name, else NULL */
+  pid_t pgid;               /* a script's process group (its pid), else 0 */
+  gboolean truncated;       /* stopped at max_output */
+  gboolean timed_out;
   gulong cancel_id;
   guint timeout_id;
   ToolParseFunc parse;
+  int slot;                 /* a script's index in script_rows, else -1 */
 } Op;
 
 static Op *
@@ -307,6 +342,7 @@ op_new (DoryPreview *self, GFile *file)
   op->self = self;
   op->cancellable = g_object_ref (self->cancellable);
   op->file = file != NULL ? g_object_ref (file) : NULL;
+  op->slot = -1;
   return op;
 }
 
@@ -317,6 +353,9 @@ op_free (Op *op)
     g_cancellable_disconnect (op->cancellable, op->cancel_id);
   g_clear_handle_id (&op->timeout_id, g_source_remove);
   g_clear_object (&op->proc);
+  g_clear_object (&op->io_cancel);
+  g_clear_pointer (&op->output, g_byte_array_unref);
+  g_free (op->name);
   if (op->enumerator != NULL)
     g_file_enumerator_close_async (op->enumerator, G_PRIORITY_LOW, NULL,
                                    NULL, NULL);
@@ -824,12 +863,24 @@ tool_path (const char *name)
   return *path != '\0' ? path : NULL;
 }
 
+/* Ends a tool: kills it (a preview.d script with its whole process
+ * group, so a child left behind cannot hold stdout open) and stops the
+ * reads; the read or wait callback then frees the op. */
+static void
+tool_stop (Op *op)
+{
+  /* By pgid, not the live pid: the script may already have exited and
+   * left a child that still holds stdout. */
+  if (op->pgid > 0)
+    kill (-op->pgid, SIGKILL);
+  g_subprocess_force_exit (op->proc);
+  g_cancellable_cancel (op->io_cancel);
+}
+
 static void
 tool_cancelled_cb (GCancellable *cancellable, gpointer data)
 {
-  Op *op = data;
-
-  g_subprocess_force_exit (op->proc);
+  tool_stop (data);
 }
 
 static gboolean
@@ -838,68 +889,183 @@ tool_timeout_cb (gpointer data)
   Op *op = data;
 
   op->timeout_id = 0;
-  g_subprocess_force_exit (op->proc);
+  op->timed_out = TRUE;
+  tool_stop (op);
   return G_SOURCE_REMOVE;
 }
 
+/* Frees @op after its reads or wait failed (cancelled, or stopped). */
 static void
-tool_done_cb (GObject *source, GAsyncResult *res, gpointer data)
+tool_abandon (Op *op, const GError *error)
 {
-  Op *op = data;
-  g_autoptr(GBytes) out = NULL;
-  g_autoptr(GError) error = NULL;
-  gboolean ok;
-
-  ok = g_subprocess_communicate_finish (G_SUBPROCESS (source), res, &out,
-                                        NULL, &error);
-  if (!op_dead (op) && ok && out != NULL)
+  if (!op_dead (op))
     {
-      gsize len;
-      const char *bytes = g_bytes_get_data (out, &len);
-      g_autofree char *text = g_strndup (bytes != NULL ? bytes : "", len);
-
-      op->parse (op->self, text);
+      if (op->timed_out && op->name != NULL)
+        g_printerr ("dory: preview script %s took longer than %d s and was stopped\n",
+                    op->name, TOOL_TIMEOUT_S);
+      else if (!op->timed_out)
+        g_debug ("preview tool failed: %s", error->message);
     }
-  else if (!ok && !op_dead (op))
-    g_debug ("preview tool failed: %s", error->message);
   op_free (op);
 }
 
+static void script_finished (DoryPreview *self, int slot, const char *output);
+
+/* Hands the collected output, NUL-terminated, to the parser. */
+static void
+tool_parse (Op *op)
+{
+  const char *output;
+
+  g_byte_array_append (op->output, (const guint8 *) "", 1);
+  output = (const char *) op->output->data;
+  if (op->slot >= 0)
+    script_finished (op->self, op->slot, output);
+  else
+    op->parse (op->self, output);
+}
+
+static void
+tool_waited_cb (GObject *source, GAsyncResult *res, gpointer data)
+{
+  Op *op = data;
+  g_autoptr(GError) error = NULL;
+
+  if (!g_subprocess_wait_finish (G_SUBPROCESS (source), res, &error) || op_dead (op))
+    {
+      tool_abandon (op, error);
+      return;
+    }
+
+  /* A script's rows count only if it ran to a clean end (or was stopped
+   * for writing too much, which keeps the first part).  Dory's own tools
+   * exit non-zero for mere warnings, so their output is always parsed. */
+  if (op->name != NULL && !op->truncated
+      && !(g_subprocess_get_if_exited (op->proc) && g_subprocess_get_exit_status (op->proc) == 0))
+    {
+      if (g_subprocess_get_if_signaled (op->proc))
+        g_printerr ("dory: preview script %s was killed by signal %d; its rows are not shown\n",
+                    op->name, g_subprocess_get_term_sig (op->proc));
+      else
+        g_printerr ("dory: preview script %s failed with exit status %d; its rows are not shown\n",
+                    op->name, g_subprocess_get_exit_status (op->proc));
+      op_free (op);
+      return;
+    }
+
+  tool_parse (op);
+  op_free (op);
+}
+
+static void tool_read_cb (GObject *source, GAsyncResult *res, gpointer data);
+
+static void
+tool_read_next (Op *op)
+{
+  g_input_stream_read_bytes_async (g_subprocess_get_stdout_pipe (op->proc), TOOL_READ_CHUNK,
+                                   G_PRIORITY_LOW, op->io_cancel, tool_read_cb, op);
+}
+
+/* Reads stdout in chunks up to max_output, so a tool that writes without
+ * end costs bounded memory; then waits for the exit status. */
+static void
+tool_read_cb (GObject *source, GAsyncResult *res, gpointer data)
+{
+  Op *op = data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GBytes) bytes = g_input_stream_read_bytes_finish (G_INPUT_STREAM (source), res, &error);
+
+  if (bytes == NULL)
+    {
+      tool_abandon (op, error);
+      return;
+    }
+
+  gsize len = g_bytes_get_size (bytes);
+  if (len > 0)
+    {
+      gsize room = op->max_output - op->output->len;
+      g_byte_array_append (op->output, g_bytes_get_data (bytes, NULL), MIN (len, room));
+      if (len >= room)
+        {
+          op->truncated = TRUE;
+          tool_stop (op);   /* cancels io_cancel; wait below would fail */
+          if (!op_dead (op))
+            tool_parse (op);
+          op_free (op);
+          return;
+        }
+      tool_read_next (op);
+      return;
+    }
+
+  /* EOF.  A process that closed stdout may still be running: the
+   * timeout keeps covering the wait. */
+  g_subprocess_wait_async (op->proc, op->io_cancel, tool_waited_cb, op);
+}
+
+/* A preview.d script gets a process group of its own (see tool_stop). */
+static void
+script_child_setup (gpointer data)
+{
+  setsid ();
+}
+
+/* Runs @argv; @parse gets its stdout.  Dory's own tools run in the C
+ * locale with stderr silenced; a preview.d script (@content_type !=
+ * NULL) keeps the user's environment and stderr, and gets
+ * DORY_CONTENT_TYPE. */
 static void
 start_tool (DoryPreview         *self,
             GFile               *file,
             const char *const   *argv,
+            const char          *content_type,
+            int                  slot,
             ToolParseFunc        parse)
 {
   g_autoptr(GError) error = NULL;
-  g_autoptr(GBytes) stdin_buf = NULL;
+  gboolean script = slot >= 0;
   GSubprocess *proc;
   Op *op;
 
   g_autoptr(GSubprocessLauncher) launcher =
-    g_subprocess_launcher_new (G_SUBPROCESS_FLAGS_STDIN_PIPE
-                               | G_SUBPROCESS_FLAGS_STDOUT_PIPE
-                               | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
-  /* The parsers expect untranslated output with "." decimals. */
-  g_subprocess_launcher_setenv (launcher, "LC_ALL", "C.UTF-8", TRUE);
+    g_subprocess_launcher_new (G_SUBPROCESS_FLAGS_STDOUT_PIPE
+                               | (script ? 0 : G_SUBPROCESS_FLAGS_STDERR_SILENCE));
+  /* stdin at EOF instead of inheriting ours. */
+  g_subprocess_launcher_set_stdin_file_path (launcher, "/dev/null");
+  if (script)
+    {
+      g_subprocess_launcher_setenv (launcher, "DORY_CONTENT_TYPE", content_type, TRUE);
+      g_subprocess_launcher_set_child_setup (launcher, script_child_setup, NULL, NULL);
+    }
+  else
+    /* The parsers expect untranslated output with "." decimals. */
+    g_subprocess_launcher_setenv (launcher, "LC_ALL", "C.UTF-8", TRUE);
   proc = g_subprocess_launcher_spawnv (launcher, argv, &error);
   if (proc == NULL)
     {
-      g_debug ("cannot run %s: %s", argv[0], error->message);
+      if (script)
+        g_printerr ("dory: cannot run preview script %s: %s\n", argv[0], error->message);
+      else
+        g_debug ("cannot run %s: %s", argv[0], error->message);
       return;
     }
 
   op = op_new (self, file);
   op->proc = proc;
   op->parse = parse;
+  op->slot = slot;
+  op->io_cancel = g_cancellable_new ();
+  op->output = g_byte_array_new ();
+  op->max_output = script ? SCRIPT_MAX_OUTPUT : TOOL_MAX_OUTPUT;
+  op->name = script ? g_path_get_basename (argv[0]) : NULL;
+  if (script)
+    op->pgid = (pid_t) atoi (g_subprocess_get_identifier (proc));
   op->cancel_id = g_cancellable_connect (op->cancellable,
                                          G_CALLBACK (tool_cancelled_cb), op,
                                          NULL);
   op->timeout_id = g_timeout_add_seconds (TOOL_TIMEOUT_S, tool_timeout_cb, op);
-  /* An empty stdin: the tool sees EOF instead of inheriting ours. */
-  stdin_buf = g_bytes_new_static ("", 0);
-  g_subprocess_communicate_async (proc, stdin_buf, op->cancellable,
-                                  tool_done_cb, op);
+  tool_read_next (op);
 }
 
 /* ffprobe -of flat: lines of key=value, strings quoted and backslash
@@ -1198,8 +1364,163 @@ start_ffprobe (DoryPreview *self, GFile *file, const char *path)
       "--", input, NULL
     };
 
-    start_tool (self, file, argv, parse_ffprobe);
+    start_tool (self, file, argv, NULL, -1, parse_ffprobe);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* preview.d scripts                                                    */
+/* ------------------------------------------------------------------ */
+
+/* Executables in $XDG_CONFIG_HOME/dory/preview.d run for every previewed
+ * local file: argv[1] is its absolute path, $DORY_CONTENT_TYPE its MIME
+ * type.  Each stdout line "Key<TAB>Value" adds a row under Dory's own;
+ * other lines are ignored.  Same 15 s timeout as Dory's own tools. */
+
+static void
+add_extra_row (DoryPreview *self, const char *key, const char *value)
+{
+  GtkWidget *k = key_label_new ();
+  GtkWidget *v = value_label_new ();
+  int row = N_ROWS + self->extra_rows++;
+
+  gtk_label_set_text (GTK_LABEL (k), key);
+  gtk_label_set_text (GTK_LABEL (v), value);
+  gtk_grid_attach (GTK_GRID (self->grid), k, 0, row, 1, 1);
+  gtk_grid_attach (GTK_GRID (self->grid), v, 1, row, 1, 1);
+  g_ptr_array_add (self->extra, k);
+  g_ptr_array_add (self->extra, v);
+}
+
+/* Rebuilds the script rows from all finished scripts, in script name
+ * order, whatever order they finished in.  A key that an earlier script
+ * already gave is left out, so with two scripts for the same type the
+ * first one by name wins. */
+static void
+render_script_rows (DoryPreview *self)
+{
+  g_autoptr (GHashTable) seen = g_hash_table_new (g_str_hash, g_str_equal);
+
+  for (guint i = 0; i < self->extra->len; i++)
+    gtk_grid_remove (GTK_GRID (self->grid), g_ptr_array_index (self->extra, i));
+  g_ptr_array_set_size (self->extra, 0);
+  self->extra_rows = 0;
+
+  for (guint s = 0; s < self->script_rows->len; s++)
+    {
+      char **rows = g_ptr_array_index (self->script_rows, s);
+
+      for (int i = 0; rows != NULL && rows[i] != NULL && rows[i + 1] != NULL; i += 2)
+        {
+          if (self->extra_rows >= SCRIPT_MAX_ROWS)
+            return;
+          if (g_hash_table_add (seen, rows[i]))
+            add_extra_row (self, rows[i], rows[i + 1]);
+        }
+    }
+}
+
+/* Parses a script's "Key<TAB>Value" lines into its slot. */
+static void
+script_finished (DoryPreview *self, int slot, const char *output)
+{
+  g_autofree char *text = g_utf8_make_valid (output, MIN (strlen (output), SCRIPT_MAX_OUTPUT));
+  g_auto (GStrv) lines = g_strsplit (text, "\n", -1);
+  g_autoptr (GStrvBuilder) rows = g_strv_builder_new ();
+
+  if ((guint) slot >= self->script_rows->len)
+    return;
+  for (int i = 0, n = 0; lines[i] != NULL && n < SCRIPT_MAX_ROWS; i++)
+    {
+      char *tab = strchr (lines[i], '\t');
+
+      if (tab == NULL)
+        continue;
+      *tab = '\0';
+      char *key = g_strstrip (lines[i]);
+      char *value = g_strstrip (tab + 1);
+      if (*key == '\0' || *value == '\0')
+        continue;
+      if (strlen (value) > SCRIPT_MAX_VALUE)
+        *g_utf8_find_prev_char (value, value + SCRIPT_MAX_VALUE + 1) = '\0';
+      g_strv_builder_add_many (rows, key, value, NULL);
+      n++;
+    }
+  g_ptr_array_index (self->script_rows, slot) = g_strv_builder_end (rows);
+  render_script_rows (self);
+}
+
+typedef struct
+{
+  DoryPreview *self;   /* not a ref: the callback only runs if not cancelled */
+  GFile *file;
+  char *path;
+  char *content_type;
+} ScriptRun;
+
+static void
+script_run_free (ScriptRun *run)
+{
+  g_object_unref (run->file);
+  g_free (run->path);
+  g_free (run->content_type);
+  g_free (run);
+}
+
+/* Worker thread: sorted paths of the executables in preview.d. */
+static void
+list_scripts_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
+{
+  g_autofree char *dir_path = g_build_filename (g_get_user_config_dir (), "dory", SCRIPT_DIR, NULL);
+  g_autoptr (GDir) dir = g_dir_open (dir_path, 0, NULL);
+  GPtrArray *scripts = g_ptr_array_new_with_free_func (g_free);
+  const char *name;
+
+  while (dir != NULL && (name = g_dir_read_name (dir)) != NULL)
+    {
+      if (name[0] == '.' || g_str_has_suffix (name, "~"))
+        continue;
+      char *path = g_build_filename (dir_path, name, NULL);
+      if (g_file_test (path, G_FILE_TEST_IS_REGULAR) && g_file_test (path, G_FILE_TEST_IS_EXECUTABLE))
+        g_ptr_array_add (scripts, path);
+      else
+        g_free (path);
+    }
+  g_ptr_array_sort_values (scripts, (GCompareFunc) strcmp);
+  g_task_return_pointer (task, scripts, (GDestroyNotify) g_ptr_array_unref);
+}
+
+static void
+on_scripts_listed (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  ScriptRun *run = g_task_get_task_data (G_TASK (result));
+  g_autoptr (GPtrArray) scripts = g_task_propagate_pointer (G_TASK (result), NULL);
+
+  /* NULL when the preview moved on (the update's cancellable fired). */
+  if (scripts == NULL)
+    return;
+  g_ptr_array_set_size (run->self->script_rows, scripts->len);
+  for (guint i = 0; i < scripts->len; i++)
+    {
+      const char *const argv[] = { g_ptr_array_index (scripts, i), run->path, NULL };
+
+      start_tool (run->self, run->file, argv, run->content_type, (int) i, NULL);
+    }
+}
+
+static void
+start_scripts (DoryPreview *self, GFile *file, const char *path, const char *content_type)
+{
+  ScriptRun *run = g_new0 (ScriptRun, 1);
+  g_autoptr (GTask) task = g_task_new (NULL, self->cancellable, on_scripts_listed, NULL);
+
+  run->self = self;
+  run->file = g_object_ref (file);
+  run->path = g_strdup (path);
+  run->content_type = g_strdup (content_type);
+  g_task_set_task_data (task, run, (GDestroyNotify) script_run_free);
+  g_task_set_return_on_cancel (task, TRUE);
+  g_task_run_in_thread (task, list_scripts_thread);
 }
 
 static void
@@ -1214,7 +1535,7 @@ start_exiv2 (DoryPreview *self, GFile *file, const char *path)
   {
     const char *const argv[] = { exiv2, "-q", "-pa", path, NULL };
 
-    start_tool (self, file, argv, parse_exiv2);
+    start_tool (self, file, argv, NULL, -1, parse_exiv2);
   }
 }
 
@@ -1398,6 +1719,8 @@ show_info (DoryPreview *self, GFile *file, GFileInfo *info)
     }
   else if (mime_has_prefix (ct, "video/") || mime_has_prefix (ct, "audio/"))
     start_ffprobe (self, file, path);
+  if (path[0] == '/')
+    start_scripts (self, file, path, ct);
 }
 
 static void
@@ -1486,6 +1809,8 @@ dory_preview_dispose (GObject *object)
   g_clear_object (&self->cancellable);
   g_clear_object (&self->file);
   g_clear_object (&self->info);
+  g_clear_pointer (&self->extra, g_ptr_array_unref);   /* the grid owns the labels */
+  g_clear_pointer (&self->script_rows, g_ptr_array_unref);
   g_clear_pointer (&self->scroller, gtk_widget_unparent);
   G_OBJECT_CLASS (dory_preview_parent_class)->dispose (object);
 }
@@ -1518,6 +1843,29 @@ new_label (gboolean wrap, gboolean selectable)
       gtk_label_set_wrap (GTK_LABEL (label), TRUE);
       gtk_label_set_wrap_mode (GTK_LABEL (label), PANGO_WRAP_WORD_CHAR);
     }
+  return label;
+}
+
+static GtkWidget *
+key_label_new (void)
+{
+  GtkWidget *label = new_label (FALSE, FALSE);
+
+  gtk_label_set_xalign (GTK_LABEL (label), 1);
+  gtk_widget_set_valign (label, GTK_ALIGN_START);
+  gtk_widget_add_css_class (label, "dory-preview-key");
+  return label;
+}
+
+static GtkWidget *
+value_label_new (void)
+{
+  GtkWidget *label = new_label (TRUE, TRUE);
+
+  /* A wrapping label's minimum is one character; without this a narrow
+   * pane breaks every value after each letter. */
+  gtk_label_set_width_chars (GTK_LABEL (label), 14);
+  gtk_widget_set_hexpand (label, TRUE);
   return label;
 }
 
@@ -1572,23 +1920,17 @@ dory_preview_init (DoryPreview *self)
   gtk_box_append (GTK_BOX (box), self->name_label);
 
   self->grid = gtk_grid_new ();
+  self->extra = g_ptr_array_new ();
+  self->script_rows = g_ptr_array_new_with_free_func ((GDestroyNotify) g_strfreev);
   gtk_grid_set_column_spacing (GTK_GRID (self->grid), 12);
   gtk_grid_set_row_spacing (GTK_GRID (self->grid), 6);
   gtk_box_append (GTK_BOX (box), self->grid);
 
   for (int i = 0; i < N_ROWS; i++)
     {
-      self->keys[i] = new_label (FALSE, FALSE);
-      gtk_label_set_xalign (GTK_LABEL (self->keys[i]), 1);
-      gtk_widget_set_valign (self->keys[i], GTK_ALIGN_START);
-      gtk_widget_add_css_class (self->keys[i], "dory-preview-key");
+      self->keys[i] = key_label_new ();
       gtk_widget_set_visible (self->keys[i], FALSE);
-
-      self->values[i] = new_label (TRUE, TRUE);
-      /* A wrapping label's minimum is one character; without this a narrow
-       * pane breaks every value after each letter. */
-      gtk_label_set_width_chars (GTK_LABEL (self->values[i]), 14);
-      gtk_widget_set_hexpand (self->values[i], TRUE);
+      self->values[i] = value_label_new ();
       gtk_widget_set_visible (self->values[i], FALSE);
 
       gtk_grid_attach (GTK_GRID (self->grid), self->keys[i], 0, i, 1, 1);

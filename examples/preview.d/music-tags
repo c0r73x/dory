@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Dory preview script: music tags (ID3, Vorbis comments, MP4, APE).
+
+Copy to ~/.config/dory/preview.d/ and make it executable.  Dory runs it
+with the file path as the only argument and the MIME type in
+$DORY_CONTENT_TYPE; every "Key<TAB>Value" line on stdout becomes a row
+in the preview pane.
+
+Reads the tags with ffprobe (from ffmpeg), which knows every common tag
+format, so one script covers MP3, FLAC, Ogg, Opus, M4A and more.
+Dory itself already shows duration, codec and bit rate.
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+# Tag names as ffprobe reports them (lower case), and their row label.
+# The first tag present wins for each label.
+SHOWN = [
+    (("title",), "Title"),
+    (("artist",), "Artist"),
+    (("album_artist", "album artist"), "Album artist"),
+    (("album",), "Album"),
+    (("track",), "Track"),
+    (("disc",), "Disc"),
+    (("date", "year", "originaldate"), "Year"),
+    (("genre",), "Genre"),
+    (("composer",), "Composer"),
+    (("comment", "description"), "Comment"),
+]
+
+
+def tags(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-of", "json",
+         "-show_entries", "format_tags:stream_tags", "--", "file:" + path],
+        capture_output=True, timeout=10, check=False,
+    ).stdout
+    data = json.loads(out or b"{}")
+    found = {}
+    # Ogg and Opus keep their tags on the stream, the rest on the format.
+    sources = [data.get("format", {})] + data.get("streams", [])
+    for source in sources:
+        for key, value in source.get("tags", {}).items():
+            found.setdefault(key.lower(), str(value))
+    return found
+
+
+def main():
+    if len(sys.argv) != 2:
+        return
+    if not os.environ.get("DORY_CONTENT_TYPE", "").startswith("audio/"):
+        return
+    found = tags(sys.argv[1])
+    for names, label in SHOWN:
+        for name in names:
+            value = " ".join(found.get(name, "").split())
+            if value:
+                print(f"{label}\t{value}")
+                break
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass        # no ffprobe or an odd file: no rows

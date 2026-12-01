@@ -1,4 +1,5 @@
-/* search.c: recursive search with fd (fallback: locate) and the search bar.
+/* search.c: recursive search with fd (fallback: locate, then find) and the
+ * search bar.
  *
  * Engine: each search is a refcounted Job.  The process's stdout is read
  * asynchronously and split on NUL; paths are sent in chunks to worker
@@ -227,7 +228,6 @@ dispatch_paths (Job *job, GPtrArray *paths)
   g_object_unref (task);
 }
 
-/* Case-insensitive substring test for the locate fallback. */
 /* @text as a POSIX extended regex matching it literally. */
 static char *
 ere_escape (const char *text)
@@ -243,6 +243,23 @@ ere_escape (const char *text)
   return g_string_free (out, FALSE);
 }
 
+/* @text as an fnmatch() pattern matching it literally. */
+static char *
+glob_escape (const char *text)
+{
+  GString *out = g_string_new (NULL);
+
+  for (const char *p = text; *p != '\0'; p++)
+    {
+      if (strchr ("*?[]\\", *p) != NULL)
+        g_string_append_c (out, '\\');
+      g_string_append_c (out, *p);
+    }
+  return g_string_free (out, FALSE);
+}
+
+/* Case-insensitive substring test for the locate and find fallbacks; it
+ * gives them fd's rules (under the root, hidden, name or full path). */
 static gboolean
 locate_accepts (Job *job, const char *path)
 {
@@ -477,15 +494,38 @@ dory_search_start (DorySearch *self, GFile *root, const char *query, gboolean hi
   else
     {
       g_autofree char *locate = g_find_program_in_path ("locate");
-      if (locate == NULL)
+      g_autofree char *find = locate == NULL ? g_find_program_in_path ("find") : NULL;
+      if (locate != NULL)
         {
-          g_warning ("Search: neither fd nor locate is installed");
+          /* locate reads *, ? and [ as a glob over the whole path; a regex
+           * with everything escaped finds the literal text, like fd
+           * --fixed-strings. */
+          g_autofree char *pattern = ere_escape (query);
+          g_strv_builder_add_many (builder, locate, "-0", "-i", "--regex", "--", pattern, NULL);
+        }
+      else if (find != NULL)
+        {
+          /* -iname/-ipath only narrow the output; locate_accepts() has the
+           * final say, with Unicode case folding.  find folds non-ASCII
+           * case only in a UTF-8 locale, so such queries are not narrowed.
+           * root_path is absolute, so find never reads it as an option or
+           * expression. */
+          g_strv_builder_add_many (builder, find, root_path, "-mindepth", "1", NULL);
+          if (!hidden)
+            g_strv_builder_add_many (builder, "-name", ".*", "-prune", "-o", NULL);
+          if (g_str_is_ascii (query))
+            {
+              g_autofree char *escaped = glob_escape (query);
+              g_autofree char *pattern = g_strconcat ("*", escaped, "*", NULL);
+              g_strv_builder_add_many (builder, full_path ? "-ipath" : "-iname", pattern, NULL);
+            }
+          g_strv_builder_add (builder, "-print0");
+        }
+      else
+        {
+          g_warning ("Search: none of fd, locate and find is installed");
           return G_LIST_MODEL (self->store);
         }
-      /* locate reads *, ? and [ as a glob over the whole path; a regex with
-       * everything escaped finds the literal text, like fd --fixed-strings. */
-      g_autofree char *pattern = ere_escape (query);
-      g_strv_builder_add_many (builder, locate, "-0", "-i", "--regex", "--", pattern, NULL);
     }
 
   g_auto (GStrv) argv = g_strv_builder_end (builder);
@@ -509,7 +549,7 @@ dory_search_start (DorySearch *self, GFile *root, const char *query, gboolean hi
   job->partial = g_byte_array_new ();
   job->pending = g_ptr_array_new_with_free_func (g_object_unref);
   job->reading = TRUE;
-  job->use_locate = fd == NULL;
+  job->use_locate = fd == NULL;   /* locate or find: filter in Dory */
   job->hidden = hidden;
   job->full_path = full_path;
   job->root_prefix = g_str_has_suffix (root_path, "/")
