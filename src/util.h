@@ -56,4 +56,8 @@ GFile *dory_file_parse_user_input (const char *text, GFile *base);
 /* Location of the dory config dir ($XDG_CONFIG_HOME/dory), created on demand. */
 const char *dory_config_dir (void);
 
+/* argv of the terminal to run ($TERMINAL, else the first known one on
+ * $PATH), or NULL when there is none.  Free with g_strfreev(). */
+GStrv dory_find_terminal (void);
+
 G_END_DECLS

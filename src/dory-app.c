@@ -1,6 +1,7 @@
 /* dory-app.c: the GtkApplication for the file manager and the portal. */
 #include "config.h"
 #include "dory-app.h"
+#include "deps.h"
 #include "desktop-settings.h"
 #include "dory-window.h"
 #include "picker.h"
@@ -127,6 +128,7 @@ dory_app_startup (GApplication *app)
   dory_desktop_settings_init ();
   dory_settings_init ();
   load_css ();
+  dory_deps_check (g_application_get_dbus_connection (app));
 
   static const GActionEntry entries[] = {
     { .name = "new-window", .activate = new_window_activated },
@@ -191,7 +193,8 @@ wait_for_portal_owner (GDBusConnection *connection)
 
 /* `dory --portal`, run by D-Bus activation.  The first process becomes
  * the primary instance and serves the portal itself; when a file manager
- * already runs, it is asked to serve it and this process exits. */
+ * already runs, it is asked to serve it and this process exits.  The
+ * portal ignores --new-instance and the single-instance setting. */
 static int
 dory_app_handle_local_options (GApplication *app, GVariantDict *options)
 {
@@ -205,7 +208,14 @@ dory_app_handle_local_options (GApplication *app, GVariantDict *options)
     }
 
   if (!g_variant_dict_contains (options, "portal"))
-    return -1;
+    {
+      /* A separate process: it has no bus name, so it never serves the
+       * portal and later `dory` runs don't open their windows in it. */
+      if (g_variant_dict_contains (options, "new-instance")
+          || !dory_settings_get_bool (DORY_SETTING_SINGLE_INSTANCE))
+        g_application_set_flags (app, g_application_get_flags (app) | G_APPLICATION_NON_UNIQUE);
+      return -1;
+    }
 
   if (!g_application_register (app, NULL, &error))
     {
@@ -270,6 +280,8 @@ dory_app_init (DoryApp *self)
   static const GOptionEntry options[] = {
     { "portal", 0, 0, G_OPTION_ARG_NONE, NULL,
       "Serve the FileChooser portal (started by D-Bus)", NULL },
+    { "new-instance", 0, 0, G_OPTION_ARG_NONE, NULL,
+      "Run a separate process instead of opening the window in the running one", NULL },
     { "version", 0, 0, G_OPTION_ARG_NONE, NULL, "Show the version", NULL },
     { NULL }
   };

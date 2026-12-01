@@ -22,6 +22,10 @@ One process serves both.  `dory --portal` (started by D-Bus) hands the
 portal to a running file manager, or starts one that stays in the
 background; later `dory` calls open their windows in that process.
 
+`dory --new-instance` runs a separate process instead.  To make that the
+default, set `single-instance=false` under `[dory]` in
+`~/.config/dory/dory.ini`.  A separate process never serves the portal.
+
 ## Use as file picker
 
 Install with prefix `/usr`: `xdg-desktop-portal` only looks for backends in
@@ -46,7 +50,8 @@ and restart `xdg-desktop-portal`.  Every other portal stays as it was.
 
 GTK ≥ 4.14, GLib ≥ 2.80, rsync, udisks2 (`udisksctl`), util-linux (`lsblk`),
 coreutils, `fd` or `plocate`.  Optional: tumbler (thumbnails), exiv2 (EXIF),
-ffmpeg (`ffprobe`, video details).
+ffmpeg (`ffprobe`, video details), a terminal (`$TERMINAL`).  On startup
+Dory prints to stderr which of these are missing and what stops working.
 
 ## License
 

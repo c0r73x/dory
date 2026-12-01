@@ -23,6 +23,7 @@ G_BEGIN_DECLS
 #define DORY_SETTING_SIDEBAR_WIDTH   "sidebar-width"   /* int,    default 200  */
 #define DORY_SETTING_PREVIEW_VISIBLE "preview-visible" /* bool,   default FALSE  */
 #define DORY_SETTING_PREVIEW_WIDTH   "preview-width"   /* int,    default 280  */
+#define DORY_SETTING_SINGLE_INSTANCE "single-instance" /* bool,   default TRUE: `dory` reuses the running process */
 
 /* Load the file (missing file = defaults).  Safe to call more than once. */
 void dory_settings_init (void);

@@ -115,3 +115,41 @@ dory_config_dir (void)
     }
   return dir;
 }
+
+/* argv of the terminal to run: $TERMINAL (which may carry arguments,
+ * e.g. "kitty -1"), else the first known terminal on $PATH. */
+GStrv
+dory_find_terminal (void)
+{
+  static const char *const candidates[] = {
+    "xdg-terminal-exec", "foot", "kitty", "alacritty", "wezterm", "ghostty",
+    "gnome-terminal", "kgx", "konsole", "xfce4-terminal", "tilix", "xterm",
+  };
+  const char *env = g_getenv ("TERMINAL");
+
+  if (env && *env)
+    {
+      g_auto (GStrv) argv = NULL;
+      if (g_shell_parse_argv (env, NULL, &argv, NULL))
+        {
+          char *path = g_find_program_in_path (argv[0]);
+          if (path)
+            {
+              g_free (argv[0]);
+              argv[0] = path;
+              return g_steal_pointer (&argv);
+            }
+        }
+    }
+  for (gsize i = 0; i < G_N_ELEMENTS (candidates); i++)
+    {
+      char *path = g_find_program_in_path (candidates[i]);
+      if (path)
+        {
+          char **argv = g_new0 (char *, 2);
+          argv[0] = path;
+          return argv;
+        }
+    }
+  return NULL;
+}
