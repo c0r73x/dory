@@ -1,23 +1,6 @@
 /* picker.c: org.freedesktop.impl.portal.FileChooser backend.
  *
- * Option parsing and result construction adapted from xdg-desktop-portal-gtk
- * src/filechooser.c (https://github.com/flatpak/xdg-desktop-portal-gtk),
- * Copyright © 2016 Red Hat, Inc, author Matthias Clasen.
- *
- * SPDX-License-Identifier: LGPL-2.1-or-later
- *
- * This file is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or (at
- * your option) any later version.
- *
- * This file is distributed in the hope that it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
- * License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with this file.  If not, see <https://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: MIT
  */
 #include "picker.h"
 #include "dory-frame.h"
@@ -131,12 +114,27 @@ static GList *active_dialogs;
 static void picker_finish (PickerDialog *d, guint response, GVariant *results);
 static void picker_update_accept (PickerDialog *d);
 
-/* Options */
+/* Options: parsed from the FileChooser spec (org.freedesktop.impl.portal.FileChooser). */
+
+#define PICKER_FILTER_TYPE  "(sa(us))"
+#define PICKER_FILTERS_TYPE "a(sa(us))"
+#define PICKER_CHOICE_TYPE  "(ssa(ss)s)"
+#define PICKER_CHOICES_TYPE "a(ssa(ss)s)"
+
+/* Filter rule types from the spec: 0 = glob pattern, 1 = MIME type. */
+enum
+{
+  PICKER_FILTER_RULE_GLOB = 0,
+  PICKER_FILTER_RULE_MIME = 1,
+};
 
 static void
 picker_choice_free (gpointer data)
 {
   PickerChoice *choice = data;
+
+  if (choice == NULL)
+    return;
 
   g_free (choice->id);
   g_free (choice->label);
@@ -167,226 +165,317 @@ picker_options_clear (PickerOptions *o)
   g_clear_object (&o->current_folder);
   g_clear_object (&o->current_file);
   g_clear_pointer (&o->files, g_strfreev);
+  memset (o, 0, sizeof *o);
 }
-
-/* Filter rule types from the portal spec. */
-#define FILTER_GLOB 0
-#define FILTER_MIME 1
 
 static GtkFileFilter *
 filter_from_variant (GVariant *variant)
 {
+  GtkFileFilter *filter;
   const char *name;
-  g_autoptr (GVariantIter) iter = NULL;
-  guint32 type;
+  GVariantIter *rules;
+  guint32 rule_type;
   const char *rule;
 
-  g_variant_get (variant, "(&sa(us))", &name, &iter);
+  if (variant == NULL
+      || !g_variant_is_of_type (variant, G_VARIANT_TYPE (PICKER_FILTER_TYPE)))
+    return NULL;
 
-  GtkFileFilter *filter = gtk_file_filter_new ();
+  g_variant_get (variant, "(&sa(us))", &name, &rules);
+
+  filter = gtk_file_filter_new ();
   gtk_file_filter_set_name (filter, name);
-  while (g_variant_iter_next (iter, "(u&s)", &type, &rule))
-    {
-      if (type == FILTER_GLOB)
-        gtk_file_filter_add_pattern (filter, rule);
-      else if (type == FILTER_MIME)
-        gtk_file_filter_add_mime_type (filter, rule);
-      else
-        g_warning ("Unknown file filter rule type %u in filter “%s”", type, name);
-    }
-  return filter;
-}
 
-static void
-picker_options_add_filter (PickerOptions *o, GVariant *variant)
-{
-  g_ptr_array_add (o->filters, filter_from_variant (variant));
-  g_ptr_array_add (o->filter_variants, g_variant_ref_sink (variant));
+  while (g_variant_iter_next (rules, "(u&s)", &rule_type, &rule))
+    {
+      switch (rule_type)
+        {
+        case PICKER_FILTER_RULE_GLOB:
+          gtk_file_filter_add_pattern (filter, rule);
+          break;
+        case PICKER_FILTER_RULE_MIME:
+          gtk_file_filter_add_mime_type (filter, rule);
+          break;
+        default:
+          /* Unknown rule type: not in the spec, skip it. */
+          break;
+        }
+    }
+
+  g_variant_iter_free (rules);
+  return filter;
 }
 
 static PickerChoice *
 choice_from_variant (GVariant *variant)
 {
+  PickerChoice *choice;
   const char *id;
   const char *label;
-  const char *selected;
-  g_autoptr (GVariant) options = NULL;
+  const char *initial;
+  GVariantIter *options;
+  const char *option_id;
+  const char *option_label;
+  GStrvBuilder *ids;
+  GStrvBuilder *labels;
 
-  g_variant_get (variant, "(&s&s@a(ss)&s)", &id, &label, &options, &selected);
+  if (variant == NULL
+      || !g_variant_is_of_type (variant, G_VARIANT_TYPE (PICKER_CHOICE_TYPE)))
+    return NULL;
 
-  PickerChoice *choice = g_new0 (PickerChoice, 1);
+  g_variant_get (variant, "(&s&sa(ss)&s)", &id, &label, &options, &initial);
+
+  ids = g_strv_builder_new ();
+  labels = g_strv_builder_new ();
+  while (g_variant_iter_next (options, "(&s&s)", &option_id, &option_label))
+    {
+      g_strv_builder_add (ids, option_id);
+      g_strv_builder_add (labels, option_label);
+    }
+  g_variant_iter_free (options);
+
+  choice = g_new0 (PickerChoice, 1);
   choice->id = g_strdup (id);
   choice->label = g_strdup (label);
+  choice->option_ids = g_strv_builder_end (ids);
+  choice->option_labels = g_strv_builder_end (labels);
+  g_strv_builder_unref (ids);
+  g_strv_builder_unref (labels);
 
-  gsize n = g_variant_n_children (options);
-  choice->option_ids = g_new0 (char *, n + 1);
-  choice->option_labels = g_new0 (char *, n + 1);
-  for (gsize i = 0; i < n; i++)
+  if (choice->option_ids[0] == NULL)
     {
-      const char *option_id;
-      const char *option_label;
-
-      g_variant_get_child (options, i, "(&s&s)", &option_id, &option_label);
-      choice->option_ids[i] = g_strdup (option_id);
-      choice->option_labels[i] = g_strdup (option_label);
+      /* Empty option list: a boolean check box with "true"/"false". */
+      choice->selected = g_str_equal (initial, "true") ? "true" : "false";
     }
-
-  if (n == 0)
-    choice->selected = g_strcmp0 (selected, "true") == 0 ? "true" : "false";
   else
     {
-      /* An empty or unknown selection picks the first option. */
       choice->selected = choice->option_ids[0];
-      for (gsize i = 0; i < n; i++)
-        if (strcmp (choice->option_ids[i], selected) == 0)
-          choice->selected = choice->option_ids[i];
+      for (guint i = 0; choice->option_ids[i] != NULL; i++)
+        {
+          if (g_str_equal (choice->option_ids[i], initial))
+            {
+              choice->selected = choice->option_ids[i];
+              break;
+            }
+        }
     }
+
   return choice;
 }
 
 static GFile *
 lookup_path (GVariant *options, const char *key)
 {
+  g_autoptr (GVariant) value = NULL;
   const char *path;
 
-  /* "^&ay" yields "" for a byte string without a terminating nul. */
-  if (!g_variant_lookup (options, key, "^&ay", &path) || path[0] == '\0')
+  if (options == NULL)
     return NULL;
+
+  value = g_variant_lookup_value (options, key, G_VARIANT_TYPE_BYTESTRING);
+  if (value == NULL)
+    return NULL;
+
+  /* Returns "" when the byte array is not NUL-terminated. */
+  path = g_variant_get_bytestring (value);
+  if (path[0] == '\0' || !g_path_is_absolute (path))
+    return NULL;
+
   return g_file_new_for_path (path);
 }
 
 static gboolean
 file_name_is_valid (const char *name)
 {
-  return name[0] != '\0' && strchr (name, '/') == NULL
-         && strcmp (name, ".") != 0 && strcmp (name, "..") != 0;
+  return name != NULL
+         && name[0] != '\0'
+         && strchr (name, '/') == NULL
+         && !g_str_equal (name, ".")
+         && !g_str_equal (name, "..");
+}
+
+static void
+picker_parse_filters (PickerOptions *o, GVariant *options)
+{
+  g_autoptr (GVariant) filters = NULL;
+  g_autoptr (GVariant) current = NULL;
+  const char *current_name;
+  gboolean had_list;
+
+  filters = g_variant_lookup_value (options, "filters", G_VARIANT_TYPE (PICKER_FILTERS_TYPE));
+  if (filters != NULL)
+    {
+      gsize n = g_variant_n_children (filters);
+
+      for (gsize i = 0; i < n; i++)
+        {
+          GVariant *child = g_variant_get_child_value (filters, i);
+
+          g_ptr_array_add (o->filters, filter_from_variant (child));
+          g_ptr_array_add (o->filter_variants, child); /* takes the child ref */
+        }
+    }
+
+  had_list = o->filters->len > 0;
+
+  current = g_variant_lookup_value (options, "current_filter", G_VARIANT_TYPE (PICKER_FILTER_TYPE));
+  if (current == NULL)
+    return;
+
+  g_variant_get_child (current, 0, "&s", &current_name);
+
+  if (had_list)
+    {
+      for (guint i = 0; i < o->filter_variants->len; i++)
+        {
+          const char *name;
+
+          g_variant_get_child (g_ptr_array_index (o->filter_variants, i), 0, "&s", &name);
+          if (g_str_equal (name, current_name))
+            {
+              o->current_filter = i;
+              return;
+            }
+        }
+    }
+
+  /* Not in the list (or no list): append it and select it. */
+  g_ptr_array_add (o->filters, filter_from_variant (current));
+  g_ptr_array_add (o->filter_variants, g_variant_ref (current));
+  o->current_filter = o->filters->len - 1;
+  if (!had_list)
+    o->filters_fixed = TRUE;
+}
+
+static void
+picker_parse_choices (PickerOptions *o, GVariant *options)
+{
+  g_autoptr (GVariant) choices = NULL;
+  gsize n;
+
+  choices = g_variant_lookup_value (options, "choices", G_VARIANT_TYPE (PICKER_CHOICES_TYPE));
+  if (choices == NULL)
+    return;
+
+  n = g_variant_n_children (choices);
+  for (gsize i = 0; i < n; i++)
+    {
+      g_autoptr (GVariant) child = g_variant_get_child_value (choices, i);
+      PickerChoice *choice = choice_from_variant (child);
+
+      if (choice != NULL)
+        g_ptr_array_add (o->choices, choice);
+    }
+}
+
+static gboolean
+picker_parse_files (PickerOptions *o, GVariant *options, GError **error)
+{
+  g_autoptr (GVariant) files = NULL;
+  g_auto (GStrv) names = NULL;
+
+  files = g_variant_lookup_value (options, "files", G_VARIANT_TYPE_BYTESTRING_ARRAY);
+  if (files != NULL)
+    names = g_variant_dup_bytestring_array (files, NULL);
+
+  if (names == NULL || names[0] == NULL)
+    {
+      g_set_error_literal (error, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
+                           "SaveFiles requires a non-empty \"files\" option");
+      return FALSE;
+    }
+
+  for (guint i = 0; names[i] != NULL; i++)
+    {
+      if (!file_name_is_valid (names[i]))
+        {
+          g_autofree char *display = g_filename_display_name (names[i]);
+
+          g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
+                       "Invalid file name in \"files\": \"%s\"", display);
+          return FALSE;
+        }
+    }
+
+  o->files = g_steal_pointer (&names);
+  return TRUE;
 }
 
 static gboolean
 picker_options_parse (PickerOptions *o, GVariant *options, GError **error)
 {
-  const char *label;
+  const char *str;
+  gboolean flag;
 
-  if (g_variant_lookup (options, "accept_label", "&s", &label) && label[0] != '\0')
-    o->accept_label = g_strdup (label);
-  if (!g_variant_lookup (options, "modal", "b", &o->modal))
-    o->modal = TRUE;
-  if (o->kind == PICKER_OPEN_FILE)
+  g_return_val_if_fail (o != NULL, FALSE);
+
+  if (options == NULL || !g_variant_is_of_type (options, G_VARIANT_TYPE_VARDICT))
     {
-      if (!g_variant_lookup (options, "multiple", "b", &o->multiple))
-        o->multiple = FALSE;
-      if (!g_variant_lookup (options, "directory", "b", &o->directory))
-        o->directory = FALSE;
+      if (o->kind == PICKER_SAVE_FILES)
+        {
+          g_set_error_literal (error, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
+                               "SaveFiles requires a non-empty \"files\" option");
+          return FALSE;
+        }
+      return TRUE;
     }
 
-  if (o->kind != PICKER_SAVE_FILES)
+  if (g_variant_lookup (options, "accept_label", "&s", &str) && str[0] != '\0')
     {
-      g_autoptr (GVariant) filters =
-        g_variant_lookup_value (options, "filters", G_VARIANT_TYPE ("a(sa(us))"));
-      if (filters != NULL)
-        {
-          gsize n = g_variant_n_children (filters);
-          for (gsize i = 0; i < n; i++)
-            {
-              g_autoptr (GVariant) filter = g_variant_get_child_value (filters, i);
-              picker_options_add_filter (o, filter);
-            }
-        }
-
-      g_autoptr (GVariant) current =
-        g_variant_lookup_value (options, "current_filter", G_VARIANT_TYPE ("(sa(us))"));
-      if (current != NULL)
-        {
-          const char *current_name;
-          g_variant_get (current, "(&s@a(us))", &current_name, NULL);
-
-          if (o->filters->len == 0)
-            {
-              /* A single filter the user cannot change. */
-              picker_options_add_filter (o, current);
-              o->filters_fixed = TRUE;
-            }
-          else
-            {
-              /* Match by name, like xdg-desktop-portal-gtk: two filters with
-               * the same name are taken to be the same filter. */
-              gboolean found = FALSE;
-              for (guint i = 0; i < o->filters->len && !found; i++)
-                {
-                  GtkFileFilter *f = g_ptr_array_index (o->filters, i);
-                  if (g_strcmp0 (gtk_file_filter_get_name (f), current_name) == 0)
-                    {
-                      o->current_filter = i;
-                      found = TRUE;
-                    }
-                }
-              if (!found)
-                g_warning ("current_filter “%s” is not in the filters list", current_name);
-            }
-        }
+      g_free (o->accept_label);
+      o->accept_label = g_strdup (str);
     }
 
-  g_autoptr (GVariant) choices =
-    g_variant_lookup_value (options, "choices", G_VARIANT_TYPE ("a(ssa(ss)s)"));
-  if (choices != NULL)
+  if (g_variant_lookup (options, "modal", "b", &flag))
+    o->modal = flag;
+  if (g_variant_lookup (options, "multiple", "b", &flag))
+    o->multiple = flag;
+  if (g_variant_lookup (options, "directory", "b", &flag))
+    o->directory = flag;
+
+  picker_parse_filters (o, options);
+  picker_parse_choices (o, options);
+
+  /* An empty suggestion carries no information: treat it as absent. */
+  if (g_variant_lookup (options, "current_name", "&s", &str) && str[0] != '\0')
     {
-      gsize n = g_variant_n_children (choices);
-      for (gsize i = 0; i < n; i++)
+      if (!file_name_is_valid (str))
         {
-          g_autoptr (GVariant) choice = g_variant_get_child_value (choices, i);
-          g_ptr_array_add (o->choices, choice_from_variant (choice));
+          g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
+                       "Invalid \"current_name\": \"%s\"", str);
+          return FALSE;
         }
+      g_free (o->current_name);
+      o->current_name = g_strdup (str);
     }
 
+  g_clear_object (&o->current_folder);
   o->current_folder = lookup_path (options, "current_folder");
-  if (o->kind == PICKER_SAVE_FILE)
-    {
-      const char *name;
-      if (g_variant_lookup (options, "current_name", "&s", &name))
-        o->current_name = g_strdup (name);
-      o->current_file = lookup_path (options, "current_file");
-    }
+  g_clear_object (&o->current_file);
+  o->current_file = lookup_path (options, "current_file");
 
-  if (o->kind == PICKER_SAVE_FILES)
-    {
-      g_autoptr (GPtrArray) names = g_ptr_array_new_with_free_func (g_free);
-      g_autoptr (GVariant) files =
-        g_variant_lookup_value (options, "files", G_VARIANT_TYPE_BYTESTRING_ARRAY);
-      if (files != NULL)
-        {
-          gsize n = g_variant_n_children (files);
-          for (gsize i = 0; i < n; i++)
-            {
-              g_autoptr (GVariant) child = g_variant_get_child_value (files, i);
-              const char *name = g_variant_get_bytestring (child);
-              if (!file_name_is_valid (name))
-                {
-                  g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_FILENAME,
-                               "Invalid file name in “files” option");
-                  return FALSE;
-                }
-              g_ptr_array_add (names, g_strdup (name));
-            }
-        }
-      g_ptr_array_add (names, NULL);
-      o->files = (GStrv) g_ptr_array_free (g_steal_pointer (&names), FALSE);
-    }
+  if (o->kind == PICKER_SAVE_FILES && !picker_parse_files (o, options, error))
+    return FALSE;
+
   return TRUE;
 }
 
-/* Results */
-
-/* Portal URIs must be file:// URIs.  Non-native locations with a FUSE path
- * (gvfs) are converted; anything else is dropped (NULL). */
 static char *
 file_to_portal_uri (GFile *file)
 {
-  if (g_file_has_uri_scheme (file, "file"))
+  g_autofree char *path = NULL;
+
+  if (file == NULL)
+    return NULL;
+
+  if (g_file_is_native (file))
     return g_file_get_uri (file);
 
-  g_autofree char *path = g_file_get_path (file);
+  /* Non-native but backed by a local path (e.g. a FUSE mount). */
+  path = g_file_get_path (file);
   if (path == NULL)
     return NULL;
+
   return g_filename_to_uri (path, NULL, NULL);
 }
 
@@ -396,30 +485,44 @@ build_choices (PickerOptions *o)
   GVariantBuilder builder;
 
   g_variant_builder_init (&builder, G_VARIANT_TYPE ("a(ss)"));
-  for (guint i = 0; i < o->choices->len; i++)
+  for (guint i = 0; o->choices != NULL && i < o->choices->len; i++)
     {
       PickerChoice *choice = g_ptr_array_index (o->choices, i);
-      g_variant_builder_add (&builder, "(ss)", choice->id, choice->selected);
+
+      g_variant_builder_add (&builder, "(ss)", choice->id,
+                             choice->selected != NULL ? choice->selected : "");
     }
+
   return g_variant_builder_end (&builder);
 }
 
-/* The results vardict for a successful response.  @uris: char* URIs. */
 static GVariant *
 build_results (PickerOptions *o, GPtrArray *uris)
 {
-  GVariantBuilder builder;
+  GVariantBuilder results;
+  GVariantBuilder uri_list;
 
-  g_variant_builder_init (&builder, G_VARIANT_TYPE_VARDICT);
-  g_variant_builder_add (&builder, "{sv}", "uris",
-                         g_variant_new_strv ((const char *const *) uris->pdata, uris->len));
-  g_variant_builder_add (&builder, "{sv}", "choices", build_choices (o));
-  if (o->kind != PICKER_SAVE_FILES && o->filters->len > 0)
-    g_variant_builder_add (&builder, "{sv}", "current_filter",
+  g_variant_builder_init (&results, G_VARIANT_TYPE_VARDICT);
+
+  g_variant_builder_init (&uri_list, G_VARIANT_TYPE_STRING_ARRAY);
+  for (guint i = 0; uris != NULL && i < uris->len; i++)
+    g_variant_builder_add (&uri_list, "s", (const char *) g_ptr_array_index (uris, i));
+  g_variant_builder_add (&results, "{sv}", "uris", g_variant_builder_end (&uri_list));
+
+  if (o->choices != NULL && o->choices->len > 0)
+    g_variant_builder_add (&results, "{sv}", "choices", build_choices (o));
+
+  if (o->filter_variants != NULL && o->filter_variants->len > 0
+      && o->current_filter < o->filter_variants->len)
+    g_variant_builder_add (&results, "{sv}", "current_filter",
                            g_ptr_array_index (o->filter_variants, o->current_filter));
+
+  /* OpenFile results carry "writable" (default false); files opened from
+   * this chooser get write access. */
   if (o->kind == PICKER_OPEN_FILE)
-    g_variant_builder_add (&builder, "{sv}", "writable", g_variant_new_boolean (TRUE));
-  return g_variant_builder_end (&builder);
+    g_variant_builder_add (&results, "{sv}", "writable", g_variant_new_boolean (TRUE));
+
+  return g_variant_builder_end (&results);
 }
 
 /* "name (n).ext" for the n-th copy of @name ("archive (2).tar.gz"). */

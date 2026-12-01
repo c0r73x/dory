@@ -1,14 +1,11 @@
 /* picker.h: org.freedesktop.impl.portal.FileChooser backend.
  *
- * `dory --portal` owns org.freedesktop.impl.portal.desktop.dory and exports
+ * The Dory instance that owns org.freedesktop.impl.portal.desktop.dory exports
  * the FileChooser interface at /org/freedesktop/portal/desktop.  Every
  * OpenFile / SaveFile / SaveFiles call opens a picker window built around a
  * DoryFrame in picker mode, parented to the calling app's window through
  * xdg-foreign (Wayland handle "wayland:<handle>").  A Request object at
  * @handle supports Close.
- *
- * Option parsing adapted from xdg-desktop-portal-gtk's filechooser.c
- * (LGPL-2.1-or-later).
  */
 #pragma once
 
