@@ -370,7 +370,7 @@ apply_preview_width (DoryFrame *self)
   g_object_get (self->inner_paned, "max-position", &max, NULL);
   if (max <= 0)
     return;
-  int width = CLAMP (dory_settings_get_int (DORY_SETTING_PREVIEW_WIDTH), 150, MAX (150, max / 2));
+  int width = CLAMP (dory_settings_get_int (DORY_SETTING_PREVIEW_WIDTH), 220, MAX (220, max / 2));
   gtk_paned_set_position (GTK_PANED (self->inner_paned), MAX (0, max - width));
   self->preview_width_ready = TRUE;
 }

@@ -1583,6 +1583,9 @@ dory_preview_init (DoryPreview *self)
       gtk_widget_set_visible (self->keys[i], FALSE);
 
       self->values[i] = new_label (TRUE, TRUE);
+      /* A wrapping label's minimum is one character; without this a narrow
+       * pane breaks every value after each letter. */
+      gtk_label_set_width_chars (GTK_LABEL (self->values[i]), 14);
       gtk_widget_set_hexpand (self->values[i], TRUE);
       gtk_widget_set_visible (self->values[i], FALSE);
 
