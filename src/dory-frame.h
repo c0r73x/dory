@@ -59,6 +59,11 @@ void dory_frame_set_multiple       (DoryFrame *self, gboolean multiple);
 /* Show a transient message in the status area (errors from background work). */
 void dory_frame_show_message (DoryFrame *self, const char *message);
 
+/* The keyboard shortcut of a frame action, in gtk_accelerator_parse()
+ * format, for the "accel" attribute of menu items.  @detailed_action is like
+ * "frame.copy" or "frame.view-mode::grid".  NULL when it has none. */
+const char *dory_frame_get_accel (const char *detailed_action);
+
 /* Signals:
  *   "location-changed"  ()
  *   "selection-changed" ()
