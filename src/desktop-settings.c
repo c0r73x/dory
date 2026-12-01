@@ -106,12 +106,18 @@ apply (const Mapping *m)
     case MAP_COLOR_SCHEME:
       {
         g_autofree char *value = g_settings_get_string (s, m->key);
+#if GTK_CHECK_VERSION (4, 20, 0)
         GtkInterfaceColorScheme scheme = GTK_INTERFACE_COLOR_SCHEME_DEFAULT;
         if (g_strcmp0 (value, "prefer-dark") == 0)
           scheme = GTK_INTERFACE_COLOR_SCHEME_DARK;
         else if (g_strcmp0 (value, "prefer-light") == 0)
           scheme = GTK_INTERFACE_COLOR_SCHEME_LIGHT;
         g_object_set (gtk, m->property, scheme, NULL);
+#else
+        /* Before GTK 4.20 the theme only knows "prefer dark". */
+        g_object_set (gtk, "gtk-application-prefer-dark-theme",
+                      g_strcmp0 (value, "prefer-dark") == 0, NULL);
+#endif
       }
       break;
 
@@ -155,10 +161,12 @@ apply (const Mapping *m)
       break;
 
     case MAP_CONTRAST:
+#if GTK_CHECK_VERSION (4, 20, 0)
       g_object_set (gtk, "gtk-interface-contrast",
                     g_settings_get_boolean (s, m->key) ? GTK_INTERFACE_CONTRAST_MORE
                                                        : GTK_INTERFACE_CONTRAST_NO_PREFERENCE,
                     NULL);
+#endif
       break;
     }
 }
