@@ -1,41 +1,1598 @@
-/* preview.c: preview pane.  STUB. */
+/* preview.c: the preview pane.
+ *
+ * Every dory_preview_set_files() call cancels the previous update's
+ * GCancellable and clears the pane, so no stale data is ever shown.  All
+ * disk access and external tools (ffprobe, exiv2) run asynchronously; their
+ * callbacks check the update's cancellable before touching the widget.
+ */
+#include "config.h"
+
 #include "preview.h"
+
+#include "gtk-util.h"
+#include "thumbnails.h"
 #include "util.h"
 
-struct _DoryPreview { GtkWidget parent_instance; GtkWidget *label; };
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#define PICTURE_MAX_HEIGHT 256
+#define ICON_SIZE 128
+#define IMAGE_MAX_BYTES (20 * 1024 * 1024)
+#define IMAGE_BOX 512
+#define TEXT_MAX_FILE (1024 * 1024)
+#define TEXT_READ_BYTES 4096
+#define TEXT_MAX_LINES 20
+#define TOOL_TIMEOUT_S 15
+#define FFPROBE_MAX_STREAMS 64
+
+/* ------------------------------------------------------------------ */
+/* Height clamp for the picture (GtkPicture is final and has no max)    */
+/* ------------------------------------------------------------------ */
+
+#define DORY_TYPE_PREVIEW_CLAMP (dory_preview_clamp_get_type ())
+G_DECLARE_FINAL_TYPE (DoryPreviewClamp, dory_preview_clamp,
+                      DORY, PREVIEW_CLAMP, GtkWidget)
+
+struct _DoryPreviewClamp
+{
+  GtkWidget parent_instance;
+  GtkWidget *child;
+  int max_height;
+};
+
+G_DEFINE_FINAL_TYPE (DoryPreviewClamp, dory_preview_clamp, GTK_TYPE_WIDGET)
+
+static void
+dory_preview_clamp_measure (GtkWidget      *widget,
+                            GtkOrientation  orientation,
+                            int             for_size,
+                            int            *minimum,
+                            int            *natural,
+                            int            *minimum_baseline,
+                            int            *natural_baseline)
+{
+  DoryPreviewClamp *self = DORY_PREVIEW_CLAMP (widget);
+  int child_for = for_size;
+
+  *minimum = 0;
+  *natural = 0;
+  if (self->child == NULL || !gtk_widget_should_layout (self->child))
+    return;
+
+  if (orientation == GTK_ORIENTATION_HORIZONTAL && for_size >= 0)
+    child_for = MIN (for_size, self->max_height);
+  gtk_widget_measure (self->child, orientation, child_for, minimum, natural,
+                      NULL, NULL);
+  if (orientation == GTK_ORIENTATION_VERTICAL)
+    {
+      *minimum = MIN (*minimum, self->max_height);
+      *natural = MIN (*natural, self->max_height);
+    }
+}
+
+static void
+dory_preview_clamp_size_allocate (GtkWidget *widget,
+                                  int        width,
+                                  int        height,
+                                  int        baseline)
+{
+  DoryPreviewClamp *self = DORY_PREVIEW_CLAMP (widget);
+
+  if (self->child != NULL && gtk_widget_should_layout (self->child))
+    gtk_widget_allocate (self->child, width, height, -1, NULL);
+}
+
+static GtkSizeRequestMode
+dory_preview_clamp_get_request_mode (GtkWidget *widget)
+{
+  return GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH;
+}
+
+static void
+dory_preview_clamp_dispose (GObject *object)
+{
+  DoryPreviewClamp *self = DORY_PREVIEW_CLAMP (object);
+
+  g_clear_pointer (&self->child, gtk_widget_unparent);
+  G_OBJECT_CLASS (dory_preview_clamp_parent_class)->dispose (object);
+}
+
+static void
+dory_preview_clamp_class_init (DoryPreviewClampClass *klass)
+{
+  GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
+
+  G_OBJECT_CLASS (klass)->dispose = dory_preview_clamp_dispose;
+  widget_class->measure = dory_preview_clamp_measure;
+  widget_class->size_allocate = dory_preview_clamp_size_allocate;
+  widget_class->get_request_mode = dory_preview_clamp_get_request_mode;
+}
+
+static void
+dory_preview_clamp_init (DoryPreviewClamp *self)
+{
+  self->max_height = PICTURE_MAX_HEIGHT;
+}
+
+static void
+clamp_set_child (DoryPreviewClamp *self, GtkWidget *child)
+{
+  self->child = child;
+  gtk_widget_set_parent (child, GTK_WIDGET (self));
+}
+
+static void
+clamp_set_max_height (DoryPreviewClamp *self, int max_height)
+{
+  max_height = CLAMP (max_height, 1, PICTURE_MAX_HEIGHT);
+  if (self->max_height == max_height)
+    return;
+  self->max_height = max_height;
+  gtk_widget_queue_resize (GTK_WIDGET (self));
+}
+
+/* ------------------------------------------------------------------ */
+/* Widget                                                               */
+/* ------------------------------------------------------------------ */
+
+typedef enum
+{
+  ROW_TYPE,
+  ROW_SIZE,
+  ROW_CONTENTS,
+  ROW_DIMENSIONS,
+  ROW_CAMERA,
+  ROW_LENS,
+  ROW_DATE_TAKEN,
+  ROW_EXPOSURE,
+  ROW_FNUMBER,
+  ROW_ISO,
+  ROW_FOCAL,
+  ROW_GPS,
+  ROW_DURATION,
+  ROW_VIDEO,
+  ROW_AUDIO,
+  ROW_BITRATE,
+  ROW_MODIFIED,
+  ROW_PERMISSIONS,
+  ROW_OWNER,
+  ROW_LOCATION,
+  ROW_LINK,
+  N_ROWS
+} Row;
+
+static const char *const row_keys[N_ROWS] = {
+  [ROW_TYPE] = "Type",
+  [ROW_SIZE] = "Size",
+  [ROW_CONTENTS] = "Contents",
+  [ROW_DIMENSIONS] = "Dimensions",
+  [ROW_CAMERA] = "Camera",
+  [ROW_LENS] = "Lens",
+  [ROW_DATE_TAKEN] = "Date taken",
+  [ROW_EXPOSURE] = "Exposure",
+  [ROW_FNUMBER] = "F-number",
+  [ROW_ISO] = "ISO",
+  [ROW_FOCAL] = "Focal length",
+  [ROW_GPS] = "GPS",
+  [ROW_DURATION] = "Duration",
+  [ROW_VIDEO] = "Video",
+  [ROW_AUDIO] = "Audio",
+  [ROW_BITRATE] = "Bitrate",
+  [ROW_MODIFIED] = "Modified",
+  [ROW_PERMISSIONS] = "Permissions",
+  [ROW_OWNER] = "Owner",
+  [ROW_LOCATION] = "Location",
+  [ROW_LINK] = "Link target",
+};
+
+struct _DoryPreview
+{
+  GtkWidget parent_instance;
+
+  GtkWidget *scroller;
+  DoryPreviewClamp *clamp;
+  GtkWidget *picture;
+  GtkWidget *icon;
+  GtkWidget *text_frame;
+  GtkWidget *text_label;
+  GtkWidget *name_label;
+  GtkWidget *grid;
+  GtkWidget *keys[N_ROWS];
+  GtkWidget *values[N_ROWS];
+
+  /* State of the current update; reset by every set_files call. */
+  GCancellable *cancellable;
+  GFile *file;
+  GFileInfo *info;
+};
+
 G_DEFINE_FINAL_TYPE (DoryPreview, dory_preview, GTK_TYPE_WIDGET)
+
+static void
+row_set_key (DoryPreview *self, Row row, const char *key, const char *value)
+{
+  gboolean visible = value != NULL && *value != '\0';
+
+  gtk_label_set_text (GTK_LABEL (self->keys[row]),
+                      key != NULL ? key : row_keys[row]);
+  gtk_label_set_text (GTK_LABEL (self->values[row]), visible ? value : "");
+  gtk_widget_set_visible (self->keys[row], visible);
+  gtk_widget_set_visible (self->values[row], visible);
+}
+
+static void
+row_set (DoryPreview *self, Row row, const char *value)
+{
+  row_set_key (self, row, NULL, value);
+}
+
+static void
+set_name (DoryPreview *self, const char *name)
+{
+  gtk_label_set_text (GTK_LABEL (self->name_label), name != NULL ? name : "");
+  gtk_widget_set_visible (self->name_label, name != NULL && *name != '\0');
+}
+
+static void
+show_icon (DoryPreview *self, GIcon *icon)
+{
+  if (icon == NULL)
+    return;
+  gtk_image_set_from_gicon (GTK_IMAGE (self->icon), icon);
+  gtk_widget_set_visible (self->icon,
+                          !gtk_widget_get_visible (GTK_WIDGET (self->clamp)));
+}
+
+static void
+show_texture (DoryPreview *self, GdkTexture *texture)
+{
+  int scale = MAX (1, gtk_widget_get_scale_factor (GTK_WIDGET (self)));
+  int height = gdk_texture_get_height (texture);
+
+  gtk_picture_set_paintable (GTK_PICTURE (self->picture),
+                             GDK_PAINTABLE (texture));
+  clamp_set_max_height (self->clamp, (height + scale - 1) / scale);
+  gtk_widget_set_visible (GTK_WIDGET (self->clamp), TRUE);
+  gtk_widget_set_visible (self->icon, FALSE);
+}
+
+static void
+preview_reset (DoryPreview *self)
+{
+  if (self->cancellable != NULL)
+    g_cancellable_cancel (self->cancellable);
+  g_clear_object (&self->cancellable);
+  g_clear_object (&self->file);
+  g_clear_object (&self->info);
+
+  gtk_picture_set_paintable (GTK_PICTURE (self->picture), NULL);
+  gtk_widget_set_visible (GTK_WIDGET (self->clamp), FALSE);
+  gtk_image_clear (GTK_IMAGE (self->icon));
+  gtk_widget_set_visible (self->icon, FALSE);
+  gtk_label_set_text (GTK_LABEL (self->text_label), "");
+  gtk_widget_set_visible (self->text_frame, FALSE);
+  set_name (self, NULL);
+  for (int i = 0; i < N_ROWS; i++)
+    row_set (self, i, NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* Async operation context                                              */
+/* ------------------------------------------------------------------ */
+
+typedef void (*ToolParseFunc) (DoryPreview *self, const char *output);
+
+/* Holds the update's cancellable; @self is only valid while that is not
+ * cancelled (dispose and every new update cancel it). */
+typedef struct
+{
+  DoryPreview *self;
+  GCancellable *cancellable;
+  GFile *file;
+  GFileEnumerator *enumerator;
+  guint64 count;
+  GSubprocess *proc;
+  gulong cancel_id;
+  guint timeout_id;
+  ToolParseFunc parse;
+} Op;
+
+static Op *
+op_new (DoryPreview *self, GFile *file)
+{
+  Op *op = g_new0 (Op, 1);
+
+  op->self = self;
+  op->cancellable = g_object_ref (self->cancellable);
+  op->file = file != NULL ? g_object_ref (file) : NULL;
+  return op;
+}
+
+static void
+op_free (Op *op)
+{
+  if (op->cancel_id != 0)
+    g_cancellable_disconnect (op->cancellable, op->cancel_id);
+  g_clear_handle_id (&op->timeout_id, g_source_remove);
+  g_clear_object (&op->proc);
+  if (op->enumerator != NULL)
+    g_file_enumerator_close_async (op->enumerator, G_PRIORITY_LOW, NULL,
+                                   NULL, NULL);
+  g_clear_object (&op->enumerator);
+  g_clear_object (&op->file);
+  g_clear_object (&op->cancellable);
+  g_free (op);
+}
+
+static gboolean
+op_dead (Op *op)
+{
+  return g_cancellable_is_cancelled (op->cancellable);
+}
+
+/* ------------------------------------------------------------------ */
+/* Formatting helpers                                                   */
+/* ------------------------------------------------------------------ */
+
+static char *
+content_type_mime (const char *content_type)
+{
+  char *mime;
+
+  if (content_type == NULL)
+    return NULL;
+  mime = g_content_type_get_mime_type (content_type);
+  return mime != NULL ? mime : g_strdup (content_type);
+}
+
+static gboolean
+mime_has_prefix (const char *content_type, const char *prefix)
+{
+  g_autofree char *mime = content_type_mime (content_type);
+
+  return mime != NULL && g_str_has_prefix (mime, prefix);
+}
+
+static char *
+format_permissions (guint32 mode)
+{
+  char s[10];
+
+  s[0] = mode & S_IRUSR ? 'r' : '-';
+  s[1] = mode & S_IWUSR ? 'w' : '-';
+  if (mode & S_ISUID)
+    s[2] = mode & S_IXUSR ? 's' : 'S';
+  else
+    s[2] = mode & S_IXUSR ? 'x' : '-';
+  s[3] = mode & S_IRGRP ? 'r' : '-';
+  s[4] = mode & S_IWGRP ? 'w' : '-';
+  if (mode & S_ISGID)
+    s[5] = mode & S_IXGRP ? 's' : 'S';
+  else
+    s[5] = mode & S_IXGRP ? 'x' : '-';
+  s[6] = mode & S_IROTH ? 'r' : '-';
+  s[7] = mode & S_IWOTH ? 'w' : '-';
+  if (mode & S_ISVTX)
+    s[8] = mode & S_IXOTH ? 't' : 'T';
+  else
+    s[8] = mode & S_IXOTH ? 'x' : '-';
+  s[9] = '\0';
+
+  if (mode & 07000)
+    return g_strdup_printf ("%s (%04o)", s, mode & 07777);
+  return g_strdup_printf ("%s (%03o)", s, mode & 0777);
+}
+
+static char *
+format_dimensions (int width, int height)
+{
+  return g_strdup_printf ("%d × %d pixels", width, height);
+}
+
+/* Formats @value with up to @digits decimals, without trailing zeros. */
+static char *
+format_number (double value, int digits)
+{
+  char buf[G_ASCII_DTOSTR_BUF_SIZE];
+  char format[8];
+  char *dot;
+  gsize len;
+
+  g_snprintf (format, sizeof format, "%%.%df", CLAMP (digits, 0, 6));
+  g_ascii_formatd (buf, sizeof buf, format, value);
+  dot = strchr (buf, '.');
+  if (dot != NULL)
+    {
+      len = strlen (buf);
+      while (len > 0 && buf[len - 1] == '0')
+        buf[--len] = '\0';
+      if (len > 0 && buf[len - 1] == '.')
+        buf[--len] = '\0';
+    }
+  return g_strdup (buf);
+}
+
+static char *
+format_duration (double seconds)
+{
+  guint64 total;
+
+  if (!(seconds >= 0) || seconds > 1e9)
+    return NULL;
+  total = (guint64) (seconds + 0.5);
+  if (total >= 3600)
+    return g_strdup_printf ("%" G_GUINT64_FORMAT ":%02u:%02u", total / 3600,
+                            (guint) (total / 60 % 60), (guint) (total % 60));
+  return g_strdup_printf ("%u:%02u", (guint) (total / 60),
+                          (guint) (total % 60));
+}
+
+/* ------------------------------------------------------------------ */
+/* Thread jobs                                                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct
+{
+  GFile *file;
+  GPtrArray *files;
+  int box;
+  gboolean load;
+} JobData;
+
+static void
+job_data_free (gpointer data)
+{
+  JobData *j = data;
+
+  g_clear_object (&j->file);
+  g_clear_pointer (&j->files, g_ptr_array_unref);
+  g_free (j);
+}
+
+static GTask *
+job_new (Op *op, GAsyncReadyCallback callback, JobData *data)
+{
+  GTask *task = g_task_new (NULL, op->cancellable, callback, op);
+
+  g_task_set_task_data (task, data, job_data_free);
+  return task;
+}
+
+/* Image: dimensions and optionally a scaled texture. */
+
+typedef struct
+{
+  GdkTexture *texture;
+  int width;
+  int height;
+} ImageResult;
+
+static void
+image_result_free (gpointer data)
+{
+  ImageResult *r = data;
+
+  g_clear_object (&r->texture);
+  g_free (r);
+}
+
+static GdkTexture *
+texture_from_pixbuf (GdkPixbuf *pixbuf)
+{
+  g_autoptr(GBytes) pixels = gdk_pixbuf_read_pixel_bytes (pixbuf);
+
+  return gdk_memory_texture_new (gdk_pixbuf_get_width (pixbuf),
+                                 gdk_pixbuf_get_height (pixbuf),
+                                 gdk_pixbuf_get_has_alpha (pixbuf)
+                                   ? GDK_MEMORY_R8G8B8A8
+                                   : GDK_MEMORY_R8G8B8,
+                                 pixels,
+                                 (gsize) gdk_pixbuf_get_rowstride (pixbuf));
+}
+
+static void
+image_thread (GTask        *task,
+              gpointer      source_object,
+              gpointer      task_data,
+              GCancellable *cancellable)
+{
+  JobData *j = task_data;
+  ImageResult *r = g_new0 (ImageResult, 1);
+  g_autofree char *path = g_file_get_path (j->file);
+
+  if (path != NULL)
+    gdk_pixbuf_get_file_info (path, &r->width, &r->height);
+
+  if (j->load && !g_cancellable_is_cancelled (cancellable))
+    {
+      g_autoptr(GdkPixbuf) pixbuf = NULL;
+
+      if (path != NULL && r->width > 0 && r->height > 0)
+        {
+          if (r->width > j->box || r->height > j->box)
+            pixbuf = gdk_pixbuf_new_from_file_at_scale (path, j->box, j->box,
+                                                        TRUE, NULL);
+          else
+            pixbuf = gdk_pixbuf_new_from_file (path, NULL);
+        }
+      if (pixbuf != NULL)
+        {
+          g_autoptr(GdkPixbuf) oriented =
+            gdk_pixbuf_apply_embedded_orientation (pixbuf);
+
+          if (oriented != NULL)
+            r->texture = texture_from_pixbuf (oriented);
+        }
+      else
+        r->texture = gdk_texture_new_from_file (j->file, NULL);
+
+      if (r->texture != NULL && (r->width <= 0 || r->height <= 0)
+          && pixbuf == NULL)
+        {
+          r->width = gdk_texture_get_width (r->texture);
+          r->height = gdk_texture_get_height (r->texture);
+        }
+    }
+
+  g_task_return_pointer (task, r, image_result_free);
+}
+
+static void
+image_done_cb (GObject *source, GAsyncResult *res, gpointer data)
+{
+  Op *op = data;
+  ImageResult *r = g_task_propagate_pointer (G_TASK (res), NULL);
+
+  if (r != NULL && !op_dead (op))
+    {
+      if (r->width > 0 && r->height > 0)
+        {
+          g_autofree char *dims = format_dimensions (r->width, r->height);
+
+          row_set (op->self, ROW_DIMENSIONS, dims);
+        }
+      if (r->texture != NULL)
+        show_texture (op->self, r->texture);
+    }
+  g_clear_pointer (&r, image_result_free);
+  op_free (op);
+}
+
+static void
+start_image_job (DoryPreview *self, GFile *file, gboolean load)
+{
+  int scale = MAX (1, gtk_widget_get_scale_factor (GTK_WIDGET (self)));
+  JobData *j = g_new0 (JobData, 1);
+  g_autoptr(GTask) task = NULL;
+
+  j->file = g_object_ref (file);
+  j->load = load;
+  j->box = IMAGE_BOX * scale;
+  task = job_new (op_new (self, file), image_done_cb, j);
+  g_task_run_in_thread (task, image_thread);
+}
+
+/* Text: the first few KB of a text file. */
+
+static void
+text_thread (GTask        *task,
+             gpointer      source_object,
+             gpointer      task_data,
+             GCancellable *cancellable)
+{
+  JobData *j = task_data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GFileInputStream) stream = NULL;
+  g_autofree char *buf = g_malloc (TEXT_READ_BYTES + 1);
+  g_autofree char *valid = NULL;
+  const char *end = NULL;
+  gsize n = 0;
+  gsize lines = 0;
+
+  stream = g_file_read (j->file, cancellable, &error);
+  if (stream == NULL
+      || !g_input_stream_read_all (G_INPUT_STREAM (stream), buf,
+                                   TEXT_READ_BYTES, &n, cancellable, &error))
+    {
+      g_task_return_error (task, g_steal_pointer (&error));
+      return;
+    }
+
+  /* Do not turn a multi-byte sequence cut at the end into garbage. */
+  if (n == TEXT_READ_BYTES && !g_utf8_validate_len (buf, n, &end)
+      && (gsize) (end - buf) + 4 > n)
+    n = (gsize) (end - buf);
+  for (gsize i = 0; i < n; i++)
+    if (buf[i] == '\0')
+      buf[i] = ' ';
+
+  valid = g_utf8_make_valid (buf, (gssize) n);
+  for (char *p = valid; *p != '\0'; p++)
+    if (*p == '\n' && ++lines >= TEXT_MAX_LINES)
+      {
+        *p = '\0';
+        break;
+      }
+  g_strchomp (valid);
+  g_task_return_pointer (task, g_steal_pointer (&valid), g_free);
+}
+
+static void
+text_done_cb (GObject *source, GAsyncResult *res, gpointer data)
+{
+  Op *op = data;
+  g_autofree char *text = g_task_propagate_pointer (G_TASK (res), NULL);
+
+  if (!op_dead (op))
+    {
+      DoryPreview *self = op->self;
+
+      if (text != NULL && *text != '\0')
+        {
+          gtk_label_set_text (GTK_LABEL (self->text_label), text);
+          gtk_widget_set_visible (self->text_frame, TRUE);
+          gtk_widget_set_visible (self->icon, FALSE);
+        }
+    }
+  op_free (op);
+}
+
+static void
+start_text_job (DoryPreview *self, GFile *file)
+{
+  JobData *j = g_new0 (JobData, 1);
+  g_autoptr(GTask) task = NULL;
+
+  j->file = g_object_ref (file);
+  task = job_new (op_new (self, file), text_done_cb, j);
+  g_task_run_in_thread (task, text_thread);
+}
+
+/* Multiple selection: total size of the non-directories. */
+
+typedef struct
+{
+  guint64 total;
+  guint files;
+  guint dirs;
+} SumResult;
+
+static void
+sum_thread (GTask        *task,
+            gpointer      source_object,
+            gpointer      task_data,
+            GCancellable *cancellable)
+{
+  JobData *j = task_data;
+  SumResult *r = g_new0 (SumResult, 1);
+
+  for (guint i = 0; i < j->files->len; i++)
+    {
+      g_autoptr(GFileInfo) info = NULL;
+
+      if (g_cancellable_is_cancelled (cancellable))
+        break;
+      info = g_file_query_info (g_ptr_array_index (j->files, i),
+                                G_FILE_ATTRIBUTE_STANDARD_TYPE ","
+                                G_FILE_ATTRIBUTE_STANDARD_SIZE,
+                                G_FILE_QUERY_INFO_NONE, cancellable, NULL);
+      if (info == NULL)
+        continue;
+      if (g_file_info_get_file_type (info) == G_FILE_TYPE_DIRECTORY)
+        r->dirs++;
+      else
+        {
+          goffset size = g_file_info_get_size (info);
+
+          r->files++;
+          if (size > 0 && r->total <= G_MAXUINT64 - (guint64) size)
+            r->total += (guint64) size;
+        }
+    }
+  g_task_return_pointer (task, r, g_free);
+}
+
+static void
+sum_done_cb (GObject *source, GAsyncResult *res, gpointer data)
+{
+  Op *op = data;
+  g_autofree SumResult *r = g_task_propagate_pointer (G_TASK (res), NULL);
+
+  if (r != NULL && !op_dead (op))
+    {
+      g_autofree char *size = g_format_size_full (r->total,
+                                                  G_FORMAT_SIZE_LONG_FORMAT);
+      g_autofree char *contents = NULL;
+
+      if (r->dirs > 0 && r->files > 0)
+        contents = g_strdup_printf ("%u %s, %u %s", r->files,
+                                    r->files == 1 ? "file" : "files", r->dirs,
+                                    r->dirs == 1 ? "folder" : "folders");
+      else if (r->dirs > 0)
+        contents = g_strdup_printf ("%u %s", r->dirs,
+                                    r->dirs == 1 ? "folder" : "folders");
+      else
+        contents = g_strdup_printf ("%u %s", r->files,
+                                    r->files == 1 ? "file" : "files");
+      row_set (op->self, ROW_CONTENTS, contents);
+      row_set_key (op->self, ROW_SIZE, "Total size", size);
+    }
+  op_free (op);
+}
+
+/* ------------------------------------------------------------------ */
+/* Folder item count                                                    */
+/* ------------------------------------------------------------------ */
+
+static void count_next_cb (GObject *source, GAsyncResult *res, gpointer data);
+
+static void
+count_finish (Op *op, const GError *error)
+{
+  if (error != NULL)
+    row_set (op->self, ROW_CONTENTS, error->message);
+  else
+    {
+      g_autofree char *count = dory_format_item_count (op->count);
+
+      row_set (op->self, ROW_CONTENTS, count);
+    }
+  op_free (op);
+}
+
+static void
+count_enumerate_cb (GObject *source, GAsyncResult *res, gpointer data)
+{
+  Op *op = data;
+  g_autoptr(GError) error = NULL;
+
+  op->enumerator = g_file_enumerate_children_finish (G_FILE (source), res,
+                                                     &error);
+  if (op_dead (op))
+    {
+      op_free (op);
+      return;
+    }
+  if (op->enumerator == NULL)
+    {
+      count_finish (op, error);
+      return;
+    }
+  g_file_enumerator_next_files_async (op->enumerator, 256, G_PRIORITY_LOW,
+                                      op->cancellable, count_next_cb, op);
+}
+
+static void
+count_next_cb (GObject *source, GAsyncResult *res, gpointer data)
+{
+  Op *op = data;
+  g_autoptr(GError) error = NULL;
+  GList *infos;
+
+  infos = g_file_enumerator_next_files_finish (G_FILE_ENUMERATOR (source),
+                                               res, &error);
+  if (op_dead (op))
+    {
+      g_list_free_full (infos, g_object_unref);
+      op_free (op);
+      return;
+    }
+  if (infos == NULL)
+    {
+      count_finish (op, error);
+      return;
+    }
+  op->count += g_list_length (infos);
+  g_list_free_full (infos, g_object_unref);
+  g_file_enumerator_next_files_async (op->enumerator, 256, G_PRIORITY_LOW,
+                                      op->cancellable, count_next_cb, op);
+}
+
+static void
+start_count (DoryPreview *self, GFile *file)
+{
+  Op *op = op_new (self, file);
+
+  row_set (self, ROW_CONTENTS, "Counting…");
+  g_file_enumerate_children_async (file, G_FILE_ATTRIBUTE_STANDARD_NAME,
+                                   G_FILE_QUERY_INFO_NONE, G_PRIORITY_LOW,
+                                   op->cancellable, count_enumerate_cb, op);
+}
+
+/* ------------------------------------------------------------------ */
+/* External tools                                                       */
+/* ------------------------------------------------------------------ */
+
+static const char *
+tool_path (const char *name)
+{
+  static GHashTable *paths;   /* name -> path or "" (not found) */
+  const char *path;
+
+  if (paths == NULL)
+    paths = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+  path = g_hash_table_lookup (paths, name);
+  if (path == NULL)
+    {
+      char *found = g_find_program_in_path (name);
+
+      path = found != NULL ? found : g_strdup ("");
+      g_hash_table_insert (paths, g_strdup (name), (char *) path);
+    }
+  return *path != '\0' ? path : NULL;
+}
+
+static void
+tool_cancelled_cb (GCancellable *cancellable, gpointer data)
+{
+  Op *op = data;
+
+  g_subprocess_force_exit (op->proc);
+}
+
+static gboolean
+tool_timeout_cb (gpointer data)
+{
+  Op *op = data;
+
+  op->timeout_id = 0;
+  g_subprocess_force_exit (op->proc);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+tool_done_cb (GObject *source, GAsyncResult *res, gpointer data)
+{
+  Op *op = data;
+  g_autoptr(GBytes) out = NULL;
+  g_autoptr(GError) error = NULL;
+  gboolean ok;
+
+  ok = g_subprocess_communicate_finish (G_SUBPROCESS (source), res, &out,
+                                        NULL, &error);
+  if (!op_dead (op) && ok && out != NULL)
+    {
+      gsize len;
+      const char *bytes = g_bytes_get_data (out, &len);
+      g_autofree char *text = g_strndup (bytes != NULL ? bytes : "", len);
+
+      op->parse (op->self, text);
+    }
+  else if (!ok && !op_dead (op))
+    g_debug ("preview tool failed: %s", error->message);
+  op_free (op);
+}
+
+static void
+start_tool (DoryPreview         *self,
+            GFile               *file,
+            const char *const   *argv,
+            ToolParseFunc        parse)
+{
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GBytes) stdin_buf = NULL;
+  GSubprocess *proc;
+  Op *op;
+
+  proc = g_subprocess_newv (argv,
+                            G_SUBPROCESS_FLAGS_STDIN_PIPE
+                            | G_SUBPROCESS_FLAGS_STDOUT_PIPE
+                            | G_SUBPROCESS_FLAGS_STDERR_SILENCE,
+                            &error);
+  if (proc == NULL)
+    {
+      g_debug ("cannot run %s: %s", argv[0], error->message);
+      return;
+    }
+
+  op = op_new (self, file);
+  op->proc = proc;
+  op->parse = parse;
+  op->cancel_id = g_cancellable_connect (op->cancellable,
+                                         G_CALLBACK (tool_cancelled_cb), op,
+                                         NULL);
+  op->timeout_id = g_timeout_add_seconds (TOOL_TIMEOUT_S, tool_timeout_cb, op);
+  /* An empty stdin: the tool sees EOF instead of inheriting ours. */
+  stdin_buf = g_bytes_new_static ("", 0);
+  g_subprocess_communicate_async (proc, stdin_buf, op->cancellable,
+                                  tool_done_cb, op);
+}
+
+/* ffprobe -of flat: lines of key=value, strings quoted and backslash
+ * escaped. */
+static GHashTable *
+parse_flat (const char *output)
+{
+  GHashTable *table = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
+                                             g_free);
+  g_auto(GStrv) lines = g_strsplit (output, "\n", -1);
+
+  for (char **l = lines; *l != NULL; l++)
+    {
+      char *eq = strchr (*l, '=');
+      char *value;
+      GString *s;
+
+      if (eq == NULL)
+        continue;
+      *eq = '\0';
+      value = eq + 1;
+      g_strchomp (value);
+      s = g_string_new (NULL);
+      if (*value == '"')
+        {
+          for (char *p = value + 1; *p != '\0' && *p != '"'; p++)
+            {
+              if (*p == '\\' && p[1] != '\0')
+                p++;
+              g_string_append_c (s, *p);
+            }
+        }
+      else
+        g_string_append (s, value);
+      g_hash_table_replace (table, g_strdup (*l), g_string_free (s, FALSE));
+    }
+  return table;
+}
+
+static const char *
+flat_get (GHashTable *table, int stream, const char *key)
+{
+  g_autofree char *full = NULL;
+  const char *value;
+
+  if (stream < 0)
+    full = g_strdup_printf ("format.%s", key);
+  else
+    full = g_strdup_printf ("streams.stream.%d.%s", stream, key);
+  value = g_hash_table_lookup (table, full);
+  if (value == NULL || *value == '\0' || strcmp (value, "N/A") == 0
+      || strcmp (value, "unknown") == 0)
+    return NULL;
+  return value;
+}
+
+static double
+parse_rate (const char *rate)
+{
+  guint64 num, den;
+  g_auto(GStrv) parts = NULL;
+
+  if (rate == NULL)
+    return 0;
+  parts = g_strsplit (rate, "/", 2);
+  if (parts[0] == NULL || parts[1] == NULL
+      || !g_ascii_string_to_unsigned (parts[0], 10, 0, G_MAXUINT32, &num, NULL)
+      || !g_ascii_string_to_unsigned (parts[1], 10, 0, G_MAXUINT32, &den, NULL)
+      || num == 0 || den == 0)
+    return 0;
+  return (double) num / (double) den;
+}
+
+static char *
+describe_codec (GHashTable *table, int stream)
+{
+  const char *codec = flat_get (table, stream, "codec_name");
+  const char *profile = flat_get (table, stream, "profile");
+
+  if (codec == NULL)
+    return g_strdup ("unknown codec");
+  if (profile != NULL)
+    return g_strdup_printf ("%s (%s)", codec, profile);
+  return g_strdup (codec);
+}
+
+static void
+parse_ffprobe (DoryPreview *self, const char *output)
+{
+  g_autoptr(GHashTable) table = parse_flat (output);
+  const char *value;
+  int video = -1;
+  int audio = -1;
+  guint64 bitrate;
+
+  for (int i = 0; i < FFPROBE_MAX_STREAMS; i++)
+    {
+      const char *type = flat_get (table, i, "codec_type");
+      const char *pic = flat_get (table, i, "disposition.attached_pic");
+
+      if (type == NULL)
+        break;
+      if (video < 0 && strcmp (type, "video") == 0
+          && (pic == NULL || strcmp (pic, "1") != 0))
+        video = i;
+      else if (audio < 0 && strcmp (type, "audio") == 0)
+        audio = i;
+    }
+
+  value = flat_get (table, -1, "duration");
+  if (value != NULL)
+    {
+      g_autofree char *duration = format_duration (g_ascii_strtod (value,
+                                                                   NULL));
+
+      row_set (self, ROW_DURATION, duration);
+    }
+
+  if (video >= 0)
+    {
+      g_autofree char *codec = describe_codec (table, video);
+      GString *s = g_string_new (codec);
+      const char *w = flat_get (table, video, "width");
+      const char *h = flat_get (table, video, "height");
+      double fps = parse_rate (flat_get (table, video, "avg_frame_rate"));
+      g_autofree char *text = NULL;
+
+      if (fps <= 0)
+        fps = parse_rate (flat_get (table, video, "r_frame_rate"));
+      if (w != NULL && h != NULL)
+        g_string_append_printf (s, ", %s × %s", w, h);
+      if (fps > 0 && fps < 1000)
+        {
+          g_autofree char *rate = format_number (fps, 2);
+
+          g_string_append_printf (s, ", %s fps", rate);
+        }
+      text = g_string_free (s, FALSE);
+      row_set (self, ROW_VIDEO, text);
+    }
+
+  if (audio >= 0)
+    {
+      g_autofree char *codec = describe_codec (table, audio);
+      GString *s = g_string_new (codec);
+      const char *layout = flat_get (table, audio, "channel_layout");
+      const char *channels = flat_get (table, audio, "channels");
+      const char *rate = flat_get (table, audio, "sample_rate");
+      g_autofree char *text = NULL;
+      guint64 hz;
+
+      if (layout != NULL)
+        g_string_append_printf (s, ", %s", layout);
+      else if (channels != NULL)
+        g_string_append_printf (s, ", %s %s", channels,
+                                strcmp (channels, "1") == 0 ? "channel"
+                                                            : "channels");
+      if (rate != NULL
+          && g_ascii_string_to_unsigned (rate, 10, 1, G_MAXUINT32, &hz, NULL))
+        {
+          g_autofree char *khz = format_number ((double) hz / 1000.0, 3);
+
+          g_string_append_printf (s, ", %s kHz", khz);
+        }
+      text = g_string_free (s, FALSE);
+      row_set (self, ROW_AUDIO, text);
+    }
+
+  value = flat_get (table, -1, "bit_rate");
+  if (value != NULL
+      && g_ascii_string_to_unsigned (value, 10, 1, G_MAXUINT64, &bitrate,
+                                     NULL))
+    {
+      g_autofree char *text = g_strdup_printf ("%" G_GUINT64_FORMAT " kb/s",
+                                               (bitrate + 500) / 1000);
+
+      row_set (self, ROW_BITRATE, text);
+    }
+}
+
+/* exiv2 -pa: "key  type  count  value" with the value translated to a
+ * readable form; the value may contain spaces. */
+static GHashTable *
+parse_exiv2_lines (const char *output)
+{
+  GHashTable *table = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
+                                             g_free);
+  g_auto(GStrv) lines = g_strsplit (output, "\n", -1);
+
+  for (char **l = lines; *l != NULL; l++)
+    {
+      char *p = *l;
+      char *key = p;
+      char *key_end;
+
+      while (*p != '\0' && !g_ascii_isspace (*p))
+        p++;
+      key_end = p;
+      /* Skip the type and count columns. */
+      for (int col = 0; col < 2; col++)
+        {
+          while (*p != '\0' && g_ascii_isspace (*p))
+            p++;
+          while (*p != '\0' && !g_ascii_isspace (*p))
+            p++;
+        }
+      while (*p != '\0' && g_ascii_isspace (*p))
+        p++;
+      if (key_end == key || *p == '\0')
+        continue;
+      *key_end = '\0';
+      g_strchomp (p);
+      if (*p != '\0' && !g_hash_table_contains (table, key))
+        g_hash_table_insert (table, g_strdup (key), g_strdup (p));
+    }
+  return table;
+}
+
+static void
+parse_exiv2 (DoryPreview *self, const char *output)
+{
+  g_autoptr(GHashTable) t = parse_exiv2_lines (output);
+  const char *make = g_hash_table_lookup (t, "Exif.Image.Make");
+  const char *model = g_hash_table_lookup (t, "Exif.Image.Model");
+  const char *lens = g_hash_table_lookup (t, "Exif.Photo.LensModel");
+  const char *date = g_hash_table_lookup (t, "Exif.Photo.DateTimeOriginal");
+  const char *iso = g_hash_table_lookup (t, "Exif.Photo.ISOSpeedRatings");
+  const char *lat = g_hash_table_lookup (t, "Exif.GPSInfo.GPSLatitude");
+  const char *lat_ref = g_hash_table_lookup (t, "Exif.GPSInfo.GPSLatitudeRef");
+  const char *lon = g_hash_table_lookup (t, "Exif.GPSInfo.GPSLongitude");
+  const char *lon_ref = g_hash_table_lookup (t,
+                                             "Exif.GPSInfo.GPSLongitudeRef");
+
+  if (make != NULL || model != NULL)
+    {
+      g_autofree char *camera = NULL;
+
+      if (make != NULL && model != NULL
+          && !g_str_has_prefix (model, make))
+        camera = g_strdup_printf ("%s %s", make, model);
+      else
+        camera = g_strdup (model != NULL ? model : make);
+      row_set (self, ROW_CAMERA, camera);
+    }
+
+  if (lens == NULL)
+    lens = g_hash_table_lookup (t, "Exif.Photo.LensSpecification");
+  row_set (self, ROW_LENS, lens);
+
+  if (date == NULL)
+    date = g_hash_table_lookup (t, "Exif.Image.DateTime");
+  if (date != NULL)
+    {
+      g_autofree char *pretty = g_strdup (date);
+
+      /* "YYYY:MM:DD HH:MM:SS" -> "YYYY-MM-DD HH:MM:SS" */
+      if (strlen (pretty) >= 10 && pretty[4] == ':' && pretty[7] == ':')
+        pretty[4] = pretty[7] = '-';
+      row_set (self, ROW_DATE_TAKEN, pretty);
+    }
+
+  row_set (self, ROW_EXPOSURE,
+           g_hash_table_lookup (t, "Exif.Photo.ExposureTime"));
+  row_set (self, ROW_FNUMBER, g_hash_table_lookup (t, "Exif.Photo.FNumber"));
+  if (iso == NULL)
+    iso = g_hash_table_lookup (t, "Exif.Photo.PhotographicSensitivity");
+  row_set (self, ROW_ISO, iso);
+  row_set (self, ROW_FOCAL,
+           g_hash_table_lookup (t, "Exif.Photo.FocalLength"));
+
+  if (lat != NULL && lon != NULL)
+    {
+      g_autofree char *gps = g_strdup_printf ("%s %s, %s %s", lat,
+                                              lat_ref != NULL ? lat_ref : "",
+                                              lon,
+                                              lon_ref != NULL ? lon_ref : "");
+
+      row_set (self, ROW_GPS, gps);
+    }
+}
+
+static void
+start_ffprobe (DoryPreview *self, GFile *file, const char *path)
+{
+  const char *ffprobe = tool_path ("ffprobe");
+  g_autofree char *input = NULL;
+
+  if (ffprobe == NULL)
+    return;
+  /* "file:" stops ffprobe from parsing "proto:" in names; "--" ends option
+   * parsing so the operand is never read as an option. */
+  input = g_strconcat ("file:", path, NULL);
+  {
+    const char *const argv[] = {
+      ffprobe, "-v", "error", "-of", "flat", "-show_format", "-show_streams",
+      "--", input, NULL
+    };
+
+    start_tool (self, file, argv, parse_ffprobe);
+  }
+}
+
+static void
+start_exiv2 (DoryPreview *self, GFile *file, const char *path)
+{
+  const char *exiv2 = tool_path ("exiv2");
+
+  if (exiv2 == NULL || path[0] != '/')
+    return;
+  /* exiv2 has no "--"; an absolute path can never be read as an option or
+   * as an action name. */
+  {
+    const char *const argv[] = { exiv2, "-q", "-pa", path, NULL };
+
+    start_tool (self, file, argv, parse_exiv2);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Updates                                                              */
+/* ------------------------------------------------------------------ */
+
+static gboolean
+info_is_image (GFileInfo *info)
+{
+  const char *ct = g_file_info_get_content_type (info);
+
+  return ct != NULL && mime_has_prefix (ct, "image/");
+}
+
+static goffset
+info_size (GFileInfo *info)
+{
+  if (!g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_STANDARD_SIZE))
+    return -1;
+  return g_file_info_get_size (info);
+}
+
+static void
+maybe_load_image (DoryPreview *self)
+{
+  goffset size = info_size (self->info);
+
+  if (info_is_image (self->info) && size > 0 && size < IMAGE_MAX_BYTES)
+    start_image_job (self, self->file, TRUE);
+}
+
+/* Shows a thumbnail; an image whose thumbnail is clearly smaller than the
+ * picture area (only a smaller flavour was cached) is loaded as well. */
+static void
+show_thumbnail (DoryPreview *self, GdkTexture *texture)
+{
+  int scale = MAX (1, gtk_widget_get_scale_factor (GTK_WIDGET (self)));
+  int target = PICTURE_MAX_HEIGHT * scale;
+
+  show_texture (self, texture);
+  if (MAX (gdk_texture_get_width (texture), gdk_texture_get_height (texture))
+      < target * 3 / 4)
+    maybe_load_image (self);
+}
+
+static void
+thumbnail_cb (GFile *file, GdkTexture *texture, gpointer user_data)
+{
+  DoryPreview *self = user_data;
+
+  /* Only called while the update that asked is current. */
+  if (texture != NULL)
+    show_thumbnail (self, texture);
+  else
+    maybe_load_image (self);
+}
+
+static void
+show_info (DoryPreview *self, GFile *file, GFileInfo *info)
+{
+  const char *ct = NULL;
+  gboolean is_dir = dory_info_is_dir (info);
+  goffset size = info_size (info);
+  g_autofree char *path = g_file_get_path (file);
+  g_autoptr(GDateTime) modified = NULL;
+  g_autoptr(GFile) parent = NULL;
+  int scale = MAX (1, gtk_widget_get_scale_factor (GTK_WIDGET (self)));
+
+  g_set_object (&self->file, file);
+  g_set_object (&self->info, info);
+
+  if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE))
+    ct = g_file_info_get_content_type (info);
+  else if (g_file_info_has_attribute (info,
+                                      G_FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE))
+    ct = g_file_info_get_attribute_string (
+      info, G_FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE);
+
+  if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME))
+    set_name (self, g_file_info_get_display_name (info));
+
+  if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_STANDARD_ICON))
+    show_icon (self, g_file_info_get_icon (info));
+
+  if (ct != NULL)
+    {
+      g_autofree char *desc = g_content_type_get_description (ct);
+      g_autofree char *mime = content_type_mime (ct);
+      g_autofree char *type = NULL;
+
+      if (mime != NULL && desc != NULL && strcmp (desc, mime) != 0)
+        type = g_strdup_printf ("%s (%s)", desc, mime);
+      else
+        type = g_strdup (desc != NULL ? desc : mime);
+      row_set (self, ROW_TYPE, type);
+    }
+
+  if (is_dir)
+    start_count (self, file);
+  else if (size >= 0)
+    {
+      g_autofree char *text = g_format_size_full ((guint64) size,
+                                                  G_FORMAT_SIZE_LONG_FORMAT);
+
+      row_set (self, ROW_SIZE, text);
+    }
+
+  modified = dory_info_get_modified (info);
+  if (modified != NULL)
+    {
+      g_autofree char *text = dory_format_date (modified);
+
+      row_set (self, ROW_MODIFIED, text);
+    }
+
+  if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_UNIX_MODE))
+    {
+      g_autofree char *text = format_permissions (
+        g_file_info_get_attribute_uint32 (info, G_FILE_ATTRIBUTE_UNIX_MODE));
+
+      row_set (self, ROW_PERMISSIONS, text);
+    }
+
+  {
+    const char *user = g_file_info_get_attribute_string (
+      info, G_FILE_ATTRIBUTE_OWNER_USER);
+    const char *group = g_file_info_get_attribute_string (
+      info, G_FILE_ATTRIBUTE_OWNER_GROUP);
+    g_autofree char *owner = NULL;
+
+    if (user != NULL && group != NULL)
+      owner = g_strdup_printf ("%s:%s", user, group);
+    else if (user != NULL)
+      owner = g_strdup (user);
+    else if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_UNIX_UID))
+      owner = g_strdup_printf ("%u", g_file_info_get_attribute_uint32 (
+                                       info, G_FILE_ATTRIBUTE_UNIX_UID));
+    row_set (self, ROW_OWNER, owner);
+  }
+
+  parent = g_file_get_parent (file);
+  if (parent != NULL)
+    {
+      g_autofree char *location = dory_file_get_display_path (parent);
+
+      row_set (self, ROW_LOCATION, location);
+    }
+
+  if (g_file_info_get_attribute_boolean (info,
+                                         G_FILE_ATTRIBUTE_STANDARD_IS_SYMLINK))
+    row_set (self, ROW_LINK,
+             g_file_info_get_attribute_byte_string (
+               info, G_FILE_ATTRIBUTE_STANDARD_SYMLINK_TARGET));
+
+  if (is_dir)
+    return;
+
+  if (ct != NULL && size > 0 && size < TEXT_MAX_FILE
+      && (mime_has_prefix (ct, "text/") || g_content_type_is_a (ct, "text/plain")))
+    start_text_job (self, file);
+  else if (ct != NULL && dory_thumbnail_supported (ct))
+    {
+      g_autoptr(GdkTexture) texture = NULL;
+
+      texture = dory_thumbnail_lookup (
+        file, info, dory_thumb_size_for_pixels (PICTURE_MAX_HEIGHT * scale),
+        self->cancellable, thumbnail_cb, self);
+      if (texture != NULL)
+        show_thumbnail (self, texture);
+    }
+  else
+    maybe_load_image (self);
+
+  if (path == NULL || ct == NULL)
+    return;
+  if (mime_has_prefix (ct, "image/"))
+    {
+      start_image_job (self, file, FALSE);
+      start_exiv2 (self, file, path);
+    }
+  else if (mime_has_prefix (ct, "video/") || mime_has_prefix (ct, "audio/"))
+    start_ffprobe (self, file, path);
+}
+
+static void
+info_cb (GObject *source, GAsyncResult *res, gpointer data)
+{
+  Op *op = data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GFileInfo) info = NULL;
+
+  info = g_file_query_info_finish (G_FILE (source), res, &error);
+  if (op_dead (op))
+    {
+      op_free (op);
+      return;
+    }
+  if (info == NULL)
+    row_set_key (op->self, ROW_TYPE, "Error", error->message);
+  else
+    show_info (op->self, op->file, info);
+  op_free (op);
+}
+
+static void
+show_file (DoryPreview *self, GFile *file)
+{
+  g_autofree char *basename = g_file_get_basename (file);
+  g_autofree char *display = NULL;
+  Op *op;
+
+  if (basename != NULL)
+    display = g_filename_display_name (basename);
+  set_name (self, display);
+
+  op = op_new (self, file);
+  g_file_query_info_async (file, DORY_FILE_ATTRIBUTES, G_FILE_QUERY_INFO_NONE,
+                           G_PRIORITY_DEFAULT, op->cancellable, info_cb, op);
+}
+
+static void
+show_multiple (DoryPreview *self, GList *files, guint n)
+{
+  g_autofree char *title = g_strdup_printf ("%u items selected", n);
+  g_autoptr(GTask) task = NULL;
+  JobData *j = g_new0 (JobData, 1);
+
+  set_name (self, title);
+  row_set_key (self, ROW_SIZE, "Total size", "Calculating…");
+
+  j->files = g_ptr_array_new_with_free_func (g_object_unref);
+  for (GList *l = files; l != NULL; l = l->next)
+    g_ptr_array_add (j->files, g_object_ref (l->data));
+  task = job_new (op_new (self, NULL), sum_done_cb, j);
+  g_task_run_in_thread (task, sum_thread);
+}
+
+void
+dory_preview_set_files (DoryPreview *self, GList *files, GFile *fallback)
+{
+  guint n;
+
+  g_return_if_fail (DORY_IS_PREVIEW (self));
+
+  preview_reset (self);
+  self->cancellable = g_cancellable_new ();
+
+  n = g_list_length (files);
+  if (n == 1)
+    show_file (self, files->data);
+  else if (n > 1)
+    show_multiple (self, files, n);
+  else if (fallback != NULL)
+    show_file (self, fallback);
+}
+
+/* ------------------------------------------------------------------ */
+/* Construction                                                         */
+/* ------------------------------------------------------------------ */
 
 static void
 dory_preview_dispose (GObject *object)
 {
-  GtkWidget *child;
-  while ((child = gtk_widget_get_first_child (GTK_WIDGET (object))) != NULL)
-    gtk_widget_unparent (child);
+  DoryPreview *self = DORY_PREVIEW (object);
+
+  if (self->cancellable != NULL)
+    g_cancellable_cancel (self->cancellable);
+  g_clear_object (&self->cancellable);
+  g_clear_object (&self->file);
+  g_clear_object (&self->info);
+  g_clear_pointer (&self->scroller, gtk_widget_unparent);
   G_OBJECT_CLASS (dory_preview_parent_class)->dispose (object);
 }
 
 static void
 dory_preview_class_init (DoryPreviewClass *klass)
 {
+  GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
+
   G_OBJECT_CLASS (klass)->dispose = dory_preview_dispose;
-  gtk_widget_class_set_layout_manager_type (GTK_WIDGET_CLASS (klass), GTK_TYPE_BIN_LAYOUT);
-  gtk_widget_class_set_css_name (GTK_WIDGET_CLASS (klass), "dory-preview");
+  gtk_widget_class_set_layout_manager_type (widget_class,
+                                            GTK_TYPE_BIN_LAYOUT);
+  gtk_widget_class_set_css_name (widget_class, "dory-preview");
+}
+
+static GtkWidget *
+new_label (gboolean wrap, gboolean selectable)
+{
+  GtkWidget *label = gtk_label_new (NULL);
+
+  gtk_label_set_xalign (GTK_LABEL (label), 0);
+  gtk_label_set_yalign (GTK_LABEL (label), 0);
+  gtk_label_set_selectable (GTK_LABEL (label), selectable);
+  /* Selectable labels must not take keyboard focus: GTK selects their whole
+   * text on focus, and the pane should not steal focus from the view.
+   * Mouse selection keeps working. */
+  gtk_widget_set_focusable (label, FALSE);
+  if (wrap)
+    {
+      gtk_label_set_wrap (GTK_LABEL (label), TRUE);
+      gtk_label_set_wrap_mode (GTK_LABEL (label), PANGO_WRAP_WORD_CHAR);
+    }
+  return label;
 }
 
 static void
 dory_preview_init (DoryPreview *self)
 {
-  self->label = gtk_label_new ("");
-  gtk_label_set_wrap (GTK_LABEL (self->label), TRUE);
-  gtk_widget_set_parent (self->label, GTK_WIDGET (self));
+  GtkWidget *box;
+  PangoAttrList *attrs;
+
+  self->scroller = gtk_scrolled_window_new ();
+  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (self->scroller),
+                                  GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_widget_set_parent (self->scroller, GTK_WIDGET (self));
+
+  box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
+  gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (self->scroller), box);
+
+  self->clamp = g_object_new (DORY_TYPE_PREVIEW_CLAMP, NULL);
+  self->picture = gtk_picture_new ();
+  gtk_picture_set_content_fit (GTK_PICTURE (self->picture),
+                               GTK_CONTENT_FIT_CONTAIN);
+  gtk_picture_set_can_shrink (GTK_PICTURE (self->picture), TRUE);
+  clamp_set_child (self->clamp, self->picture);
+  gtk_widget_set_visible (GTK_WIDGET (self->clamp), FALSE);
+  gtk_box_append (GTK_BOX (box), GTK_WIDGET (self->clamp));
+
+  self->icon = gtk_image_new ();
+  gtk_image_set_pixel_size (GTK_IMAGE (self->icon), ICON_SIZE);
+  gtk_widget_set_halign (self->icon, GTK_ALIGN_CENTER);
+  gtk_widget_set_visible (self->icon, FALSE);
+  gtk_box_append (GTK_BOX (box), self->icon);
+
+  self->text_label = new_label (TRUE, TRUE);
+  gtk_widget_add_css_class (self->text_label, "monospace");
+  gtk_widget_set_margin_start (self->text_label, 6);
+  gtk_widget_set_margin_end (self->text_label, 6);
+  gtk_widget_set_margin_top (self->text_label, 6);
+  gtk_widget_set_margin_bottom (self->text_label, 6);
+  self->text_frame = gtk_frame_new (NULL);
+  gtk_frame_set_child (GTK_FRAME (self->text_frame), self->text_label);
+  gtk_widget_set_visible (self->text_frame, FALSE);
+  gtk_box_append (GTK_BOX (box), self->text_frame);
+
+  self->name_label = new_label (TRUE, TRUE);
+  attrs = pango_attr_list_new ();
+  pango_attr_list_insert (attrs, pango_attr_weight_new (PANGO_WEIGHT_BOLD));
+  pango_attr_list_insert (attrs, pango_attr_scale_new (1.2));
+  gtk_label_set_attributes (GTK_LABEL (self->name_label), attrs);
+  pango_attr_list_unref (attrs);
+  gtk_widget_add_css_class (self->name_label, "dory-preview-name");
+  gtk_widget_set_visible (self->name_label, FALSE);
+  gtk_box_append (GTK_BOX (box), self->name_label);
+
+  self->grid = gtk_grid_new ();
+  gtk_grid_set_column_spacing (GTK_GRID (self->grid), 12);
+  gtk_grid_set_row_spacing (GTK_GRID (self->grid), 6);
+  gtk_box_append (GTK_BOX (box), self->grid);
+
+  for (int i = 0; i < N_ROWS; i++)
+    {
+      self->keys[i] = new_label (FALSE, FALSE);
+      gtk_label_set_xalign (GTK_LABEL (self->keys[i]), 1);
+      gtk_widget_set_valign (self->keys[i], GTK_ALIGN_START);
+      gtk_widget_add_css_class (self->keys[i], "dory-preview-key");
+      gtk_widget_set_visible (self->keys[i], FALSE);
+
+      self->values[i] = new_label (TRUE, TRUE);
+      gtk_widget_set_hexpand (self->values[i], TRUE);
+      gtk_widget_set_visible (self->values[i], FALSE);
+
+      gtk_grid_attach (GTK_GRID (self->grid), self->keys[i], 0, i, 1, 1);
+      gtk_grid_attach (GTK_GRID (self->grid), self->values[i], 1, i, 1, 1);
+    }
 }
 
-DoryPreview *dory_preview_new (void) { return g_object_new (DORY_TYPE_PREVIEW, NULL); }
-
-void
-dory_preview_set_files (DoryPreview *self, GList *files, GFile *fallback)
+DoryPreview *
+dory_preview_new (void)
 {
-  GFile *file = files != NULL ? files->data : fallback;
-  g_autofree char *name = file != NULL ? g_file_get_basename (file) : NULL;
-  gtk_label_set_text (GTK_LABEL (self->label), name != NULL ? name : "");
+  return g_object_new (DORY_TYPE_PREVIEW, NULL);
 }
