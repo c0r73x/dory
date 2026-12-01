@@ -19,6 +19,9 @@ const char *dory_drive_get_mountpoint (DoryDrive *drive); /* NULL when not mount
 const char *dory_drive_get_parent     (DoryDrive *drive); /* whole disk "/dev/sdb" for power-off */
 guint64     dory_drive_get_size       (DoryDrive *drive);
 GIcon      *dory_drive_get_icon       (DoryDrive *drive); /* transfer none */
+/* RM=1 or HOTPLUG=1 on the drive or its parent disk: can be ejected
+ * (powered off).  FALSE for e.g. an internal disk mounted under /media. */
+gboolean    dory_drive_is_removable   (DoryDrive *drive);
 
 /* A GListModel of DoryDrive kept up to date.  Singleton, transfer none. */
 GListModel *dory_drives_get_model (void);
