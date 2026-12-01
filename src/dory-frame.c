@@ -1373,6 +1373,7 @@ on_browser_popup (DoryBrowser *browser, double x, double y, gpointer user_data)
 
   update_actions (self);
   g_autoptr (GMenuModel) model = dory_context_menu_build (dory_browser_get_kind (browser), files, infos,
+                                                          self->current ? self->current->dir : NULL,
                                                           self->mode == DORY_FRAME_PICKER);
   g_list_free_full (infos, g_object_unref);
   dory_file_list_free (files);

@@ -23,7 +23,7 @@ G_BEGIN_DECLS
  * Trash Delete / New Folder / Bookmark / Show Hidden.  Trash kind: Restore,
  * Delete Permanently, Empty Trash. */
 GMenuModel *dory_context_menu_build (DoryBrowserKind kind, GList *files, GList *infos,
-                                     gboolean in_picker);
+                                     GFile *location, gboolean in_picker);
 
 /* Open with the default app per content type (folders are not handled
  * here).  Errors are shown in a dialog over @parent. */

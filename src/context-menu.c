@@ -1131,7 +1131,7 @@ trash_menu (GList *files, gboolean in_picker)
 }
 
 static GMenuModel *
-background_menu (DoryBrowserKind kind, gboolean in_picker)
+background_menu (DoryBrowserKind kind, GFile *location, gboolean in_picker)
 {
   GMenu *menu = g_menu_new ();
   g_autoptr (GMenu) create = g_menu_new ();
@@ -1152,7 +1152,9 @@ background_menu (DoryBrowserKind kind, gboolean in_picker)
       if (!in_picker)
         append_item (place, "Open Terminal Here", "frame.open-terminal");
       /* The frame toggles: it removes the bookmark when there is one. */
-      append_item (place, "Add Bookmark", "frame.bookmark");
+      append_item (place,
+                   location && dory_bookmarks_contains (location) ? "Remove Bookmark" : "Add Bookmark",
+                   "frame.bookmark");
     }
   append_item (view, "Show Hidden Files", "frame.show-hidden");
 
@@ -1219,14 +1221,15 @@ selection_menu (GList *files, GList *infos, gboolean in_picker)
 }
 
 GMenuModel *
-dory_context_menu_build (DoryBrowserKind kind, GList *files, GList *infos, gboolean in_picker)
+dory_context_menu_build (DoryBrowserKind kind, GList *files, GList *infos, GFile *location,
+                         gboolean in_picker)
 {
   GMenuModel *menu;
 
   if (kind == DORY_BROWSER_TRASH)
     menu = trash_menu (files, in_picker);
   else if (files == NULL)
-    menu = background_menu (kind, in_picker);
+    menu = background_menu (kind, location, in_picker);
   else
     menu = selection_menu (files, infos, in_picker);
 
