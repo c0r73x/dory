@@ -10,6 +10,7 @@
 #include "util.h"
 
 #include <signal.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define NOTIFY_INTERVAL_MS 100
@@ -48,6 +49,62 @@ static gboolean
 exists_nofollow (GFile *file)
 {
   return query_type_nofollow (file, NULL);
+}
+
+/* Path of @file with every symlink resolved; the last component is kept
+ * as is unless @follow_last.  NULL when it cannot be resolved. */
+static char *
+canonical_path (GFile *file, gboolean follow_last)
+{
+  g_autofree char *path = g_file_get_path (file);
+
+  if (path == NULL)
+    return NULL;
+  if (follow_last)
+    return realpath (path, NULL);
+
+  g_autoptr (GFile) parent = g_file_get_parent (file);
+  g_autofree char *base = g_file_get_basename (file);
+  if (parent == NULL)
+    return g_strdup (path);
+  g_autofree char *parent_path = g_file_get_path (parent);
+  char *real_parent = realpath (parent_path, NULL);
+  if (real_parent == NULL)
+    return NULL;
+  char *result = g_build_filename (real_parent, base, NULL);
+  free (real_parent);
+  return result;
+}
+
+/* Like dory_file_is_inside(), but through symlinked paths: is @inner (the
+ * item itself, not followed) @outer or inside it? */
+static gboolean
+canonical_is_inside (GFile *inner, GFile *outer)
+{
+  g_autofree char *a = canonical_path (inner, FALSE);
+  g_autofree char *b = canonical_path (outer, FALSE);
+
+  if (a == NULL || b == NULL)
+    return FALSE;
+  if (strcmp (b, "/") == 0)
+    return TRUE;
+  size_t n = strlen (b);
+  return strncmp (a, b, n) == 0 && (a[n] == '\0' || a[n] == '/');
+}
+
+/* Is @dir (followed, since it is written into) @source or inside it? */
+static gboolean
+canonical_dir_inside (GFile *dir, GFile *source)
+{
+  g_autofree char *a = canonical_path (dir, TRUE);
+  g_autofree char *b = canonical_path (source, FALSE);
+
+  if (a == NULL || b == NULL)
+    return FALSE;
+  size_t n = strlen (b);
+  if (strcmp (b, "/") == 0)
+    return TRUE;
+  return strncmp (a, b, n) == 0 && (a[n] == '\0' || a[n] == '/');
 }
 
 GPtrArray *
@@ -894,6 +951,11 @@ run_command (Worker *w, const char * const *argv, const Item *item, GError **err
   g_clear_object (&job->process);
   g_mutex_unlock (&job->lock);
 
+  /* A command that finished before the cancel landed did its work. */
+  if (waited && g_subprocess_get_if_exited (process)
+      && g_subprocess_get_exit_status (process) == 0)
+    return TRUE;
+
   if (worker_cancelled (w))
     {
       g_clear_error (error);
@@ -902,9 +964,6 @@ run_command (Worker *w, const char * const *argv, const Item *item, GError **err
     }
   if (!waited)
     return FALSE;
-
-  if (g_subprocess_get_if_exited (process) && g_subprocess_get_exit_status (process) == 0)
-    return TRUE;
 
   g_autofree char *text = g_strdup (g_strstrip (w->output->str));
   if (text[0] != '\0')
@@ -1031,6 +1090,16 @@ plan_item (Worker *w, GFile *source, GHashTable *claimed)
     }
   item->is_dir = src_type == G_FILE_TYPE_DIRECTORY;
 
+  /* validate_transfer() compares paths as given; a symlinked path to the
+   * same folder gets through it. */
+  if (item->is_dir && canonical_dir_inside (job->dest_dir, source))
+    {
+      record_error (w, g_error_new (G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                                    "Cannot %s “%s” into itself",
+                                    job->kind == DORY_JOB_MOVE ? "move" : "copy", item->name));
+      return NULL;
+    }
+
   g_autofree char *basename = g_file_get_basename (source);
   g_autoptr (GFile) parent = g_file_get_parent (source);
   gboolean in_parent = parent != NULL && g_file_equal (parent, job->dest_dir);
@@ -1069,7 +1138,8 @@ plan_item (Worker *w, GFile *source, GHashTable *claimed)
 
         case DORY_CONFLICT_REPLACE:
         default:
-          if (dory_file_is_inside (source, item->dest))
+          if (dory_file_is_inside (source, item->dest)
+              || canonical_is_inside (source, item->dest))
             {
               record_error (w, g_error_new (G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
                                             "Cannot replace a folder with “%s”, which is inside it",
@@ -1078,7 +1148,10 @@ plan_item (Worker *w, GFile *source, GHashTable *claimed)
             }
           item->replace = TRUE;
           item->merge = item->is_dir && dest_type == G_FILE_TYPE_DIRECTORY;
-          item->remove_first = item->is_dir != (dest_type == G_FILE_TYPE_DIRECTORY);
+          /* A symlink in the way is always replaced itself: rsync would
+           * follow a link to a folder and write into its target. */
+          item->remove_first = item->is_dir != (dest_type == G_FILE_TYPE_DIRECTORY)
+                               || dest_type == G_FILE_TYPE_SYMBOLIC_LINK;
           break;
         }
     }
@@ -1102,6 +1175,56 @@ plan_item (Worker *w, GFile *source, GHashTable *claimed)
     }
 
   return g_steal_pointer (&item);
+}
+
+/* rm -rf that ignores cancellation: cleanup must finish once started. */
+static gboolean
+remove_tree_now (GFile *file, GError **error)
+{
+  g_autofree char *path = g_file_get_path (file);
+  const char *argv[] = { "rm", "-rf", "--", path, NULL };
+  g_autoptr (GSubprocess) process = NULL;
+
+  if (path == NULL || !g_path_is_absolute (path))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "Not a local file");
+      return FALSE;
+    }
+  process = g_subprocess_newv (argv, G_SUBPROCESS_FLAGS_STDERR_SILENCE, error);
+  return process != NULL && g_subprocess_wait_check (process, NULL, error);
+}
+
+/* Hidden sibling that holds a replaced item until its replacement is in
+ * place, so a failed or cancelled transfer can put it back. */
+static GFile *
+move_aside (GFile *dest, GError **error)
+{
+  g_autoptr (GFile) parent = g_file_get_parent (dest);
+  g_autofree char *base = g_file_get_basename (dest);
+
+  if (parent == NULL || base == NULL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid destination");
+      return NULL;
+    }
+  for (int attempt = 0; attempt < 16; attempt++)
+    {
+      g_autofree char *name = g_strdup_printf (".%s.dory-replaced-%08x", base, g_random_int ());
+      g_autoptr (GFile) backup = g_file_get_child (parent, name);
+      g_autoptr (GError) local_error = NULL;
+
+      if (g_file_move (dest, backup,
+                       G_FILE_COPY_NOFOLLOW_SYMLINKS | G_FILE_COPY_NO_FALLBACK_FOR_MOVE,
+                       NULL, NULL, NULL, &local_error))
+        return g_steal_pointer (&backup);
+      if (!g_error_matches (local_error, G_IO_ERROR, G_IO_ERROR_EXISTS))
+        {
+          g_propagate_error (error, g_steal_pointer (&local_error));
+          return NULL;
+        }
+    }
+  g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_EXISTS, "No free temporary name");
+  return NULL;
 }
 
 static gboolean
@@ -1133,16 +1256,55 @@ transfer_rsync (Worker *w, Item *item, GError **error)
   return TRUE;
 }
 
+static gboolean transfer_item_inner (Worker *w, Item *item, GError **error);
+
 static gboolean
 transfer_item (Worker *w, Item *item, GError **error)
 {
+  g_autoptr (GFile) backup = NULL;
+  g_autoptr (GError) cleanup_error = NULL;
+
   if (item->remove_first)
     {
-      const char *argv[] = { "rm", "-rf", "--", item->dest_path, NULL };
-      if (!run_command (w, argv, NULL, error))
+      if (worker_cancelled (w))
+        {
+          g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Operation was cancelled");
+          return FALSE;
+        }
+      backup = move_aside (item->dest, error);
+      if (backup == NULL)
         return FALSE;
     }
 
+  if (transfer_item_inner (w, item, error))
+    {
+      if (backup != NULL && !remove_tree_now (backup, &cleanup_error))
+        g_warning ("Could not remove the replaced item: %s", cleanup_error->message);
+      return TRUE;
+    }
+
+  if (backup == NULL)
+    return FALSE;
+
+  /* Put the replaced item back.  A partial copy is removed first; a partial
+   * move is not, since files already moved exist nowhere else. */
+  if (w->job->kind == DORY_JOB_COPY && query_type_nofollow (item->dest, NULL))
+    remove_tree_now (item->dest, NULL);
+  if (!query_type_nofollow (item->dest, NULL)
+      && g_file_move (backup, item->dest,
+                      G_FILE_COPY_NOFOLLOW_SYMLINKS | G_FILE_COPY_NO_FALLBACK_FOR_MOVE,
+                      NULL, NULL, NULL, &cleanup_error))
+    return FALSE;
+
+  g_autofree char *kept = g_file_get_path (backup);
+  if (error != NULL && *error != NULL)
+    g_prefix_error (error, "The replaced item was kept as “%s”: ", kept);
+  return FALSE;
+}
+
+static gboolean
+transfer_item_inner (Worker *w, Item *item, GError **error)
+{
   if (item->method == METHOD_GIO_MOVE)
     {
       g_autoptr (GError) local_error = NULL;
@@ -1163,6 +1325,14 @@ transfer_item (Worker *w, Item *item, GError **error)
           g_propagate_error (error, g_steal_pointer (&local_error));
           return FALSE;
         }
+
+      /* Weigh the fallback in the progress total. */
+      GFileType type = item->is_dir ? G_FILE_TYPE_DIRECTORY : G_FILE_TYPE_REGULAR;
+      item->size = scan_size (item->source, type, w->cancellable);
+      if (item->size > G_MAXUINT64 - w->total_bytes)
+        w->total_bytes = G_MAXUINT64;
+      else
+        w->total_bytes += item->size;
     }
 
   return transfer_rsync (w, item, error);
@@ -1296,7 +1466,10 @@ worker_thread (GTask *task, gpointer source_object, gpointer task_data, GCancell
       break;
     }
 
-  if (worker_cancelled (w))
+  /* A real failure before the cancel is worth more than "cancelled". */
+  if (w->error != NULL && !g_error_matches (w->error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    g_task_return_error (task, g_steal_pointer (&w->error));
+  else if (worker_cancelled (w))
     g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Operation was cancelled");
   else if (w->error != NULL)
     g_task_return_error (task, g_steal_pointer (&w->error));

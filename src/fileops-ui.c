@@ -266,8 +266,30 @@ typedef struct
   GPtrArray *conflicts;         /* DoryConflict* */
   GArray *infos;                /* ConflictInfo */
   guint current;
+  /* "Apply to all" answers, kept apart for folder merges and the rest:
+   * agreeing to merge folders must not replace a folder with a file. */
+  int all_merge;                /* DoryConflictAction, or -1 */
+  int all_other;
   DoryJob *job;
 } TransferOp;
+
+static gboolean
+conflict_is_merge (const DoryConflict *conflict)
+{
+  return conflict->source_is_dir && conflict->dest_is_dir;
+}
+
+/* Conflicts from op->current on that are of the same kind as @conflict. */
+static guint
+count_same_kind (TransferOp *op, const DoryConflict *conflict)
+{
+  guint n = 0;
+
+  for (guint i = op->current; i < op->conflicts->len; i++)
+    if (conflict_is_merge (g_ptr_array_index (op->conflicts, i)) == conflict_is_merge (conflict))
+      n++;
+  return n;
+}
 
 static void
 conflict_info_clear (ConflictInfo *info)
@@ -279,6 +301,10 @@ conflict_info_clear (ConflictInfo *info)
 static void
 transfer_op_free (TransferOp *op)
 {
+  GApplication *app = g_application_get_default ();
+
+  if (app != NULL)
+    g_application_release (app);
   clear_parent (&op->parent);
   dory_file_list_free (op->files);
   g_clear_object (&op->dest_dir);
@@ -357,18 +383,15 @@ conflict_answer (ConflictDialog *cd, int response)
       return;
     }
 
+  DoryConflict *conflict = g_ptr_array_index (op->conflicts, op->current);
+  dory_job_set_conflict_action (op->job, conflict->source, (DoryConflictAction) response);
+  op->current++;
   if (apply_all)
     {
-      /* Remaining conflicts have no explicit action yet, so the default
-       * covers exactly them. */
-      dory_job_set_default_conflict_action (op->job, (DoryConflictAction) response);
-      op->current = op->conflicts->len;
-    }
-  else
-    {
-      DoryConflict *conflict = g_ptr_array_index (op->conflicts, op->current);
-      dory_job_set_conflict_action (op->job, conflict->source, (DoryConflictAction) response);
-      op->current++;
+      if (conflict_is_merge (conflict))
+        op->all_merge = response;
+      else
+        op->all_other = response;
     }
 
   show_next_conflict (op);
@@ -446,7 +469,7 @@ show_conflict_dialog (TransferOp *op)
   ConflictInfo *info = &g_array_index (op->infos, ConflictInfo, op->current);
   DoryConflict *conflict = info->conflict;
   gboolean merge = conflict->source_is_dir && conflict->dest_is_dir;
-  guint remaining = op->conflicts->len - op->current;
+  guint remaining = count_same_kind (op, conflict);
   ConflictDialog *cd = g_new0 (ConflictDialog, 1);
 
   g_autofree char *basename = g_file_get_basename (conflict->dest);
@@ -519,9 +542,11 @@ show_conflict_dialog (TransferOp *op)
                 info->source_info, conflict->source_is_dir);
   gtk_box_append (GTK_BOX (box), grid);
 
-  if (op->conflicts->len > 1)
+  if (remaining > 1)
     {
-      g_autofree char *label = g_strdup_printf ("_Apply to all (%u remaining)", remaining);
+      g_autofree char *label =
+        g_strdup_printf (merge ? "_Apply to all folders (%u remaining)"
+                               : "_Apply to all (%u remaining)", remaining);
       GtkWidget *check = gtk_check_button_new_with_mnemonic (label);
       cd->apply_all = GTK_CHECK_BUTTON (check);
       gtk_box_append (GTK_BOX (box), check);
@@ -547,6 +572,18 @@ show_conflict_dialog (TransferOp *op)
 static void
 show_next_conflict (TransferOp *op)
 {
+  /* Answer what "Apply to all" already covers. */
+  while (op->current < op->conflicts->len)
+    {
+      DoryConflict *conflict = g_ptr_array_index (op->conflicts, op->current);
+      int action = conflict_is_merge (conflict) ? op->all_merge : op->all_other;
+
+      if (action < 0)
+        break;
+      dory_job_set_conflict_action (op->job, conflict->source, (DoryConflictAction) action);
+      op->current++;
+    }
+
   if (op->current >= op->conflicts->len)
     transfer_op_run (op);
   else
@@ -578,6 +615,11 @@ start_transfer (DoryJobKind kind, GtkWindow *parent, GList *files, GFile *dest_d
 
   TransferOp *op = g_new0 (TransferOp, 1);
   op->kind = kind;
+  op->all_merge = -1;
+  op->all_other = -1;
+  /* Held while conflicts are scanned and asked about; run_job() takes over. */
+  if (g_application_get_default () != NULL)
+    g_application_hold (g_application_get_default ());
   set_parent (&op->parent, parent);
   op->files = dory_file_list_copy (files);
   op->dest_dir = g_object_ref (dest_dir);
