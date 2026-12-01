@@ -7,6 +7,7 @@
 #include <gio/gdesktopappinfo.h>
 #include <string.h>
 
+#include "dory-frame.h"
 #include "gtk-util.h"
 #include "sidebar.h"
 #include "util.h"
@@ -953,7 +954,13 @@ dory_custom_action_run (GtkWindow *parent, const char *id, GList *files)
 static void
 append_item (GMenu *menu, const char *label, const char *action)
 {
-  g_menu_append (menu, label, action);
+  g_autoptr (GMenuItem) item = g_menu_item_new (label, action);
+  const char *accel = action ? dory_frame_get_accel (action) : NULL;
+
+  /* Show the frame's shortcut next to the label. */
+  if (accel)
+    g_menu_item_set_attribute (item, "accel", "s", accel);
+  g_menu_append_item (menu, item);
 }
 
 static void
