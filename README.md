@@ -16,7 +16,15 @@ ninja -C build
 
 ## Use as file picker
 
-Install (`ninja -C build install`), then in
+Install with prefix `/usr`: `xdg-desktop-portal` only looks for backends in
+`/usr/share/xdg-desktop-portal/portals`.
+
+```sh
+meson setup build --prefix=/usr
+sudo ninja -C build install
+```
+
+Then in
 `~/.config/xdg-desktop-portal/<desktop>-portals.conf` set
 
 ```ini
