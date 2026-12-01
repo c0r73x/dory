@@ -206,6 +206,18 @@ struct _DoryPreview
   GtkWidget *icon;
   GtkWidget *text_frame;
   GtkWidget *text_label;
+  /* Playback runs in dory-player; nothing autoplays.  Audio plays
+   * under the controls below, video in the player's own window. */
+  GtkWidget *media_box;      /* play button, position, time */
+  GtkWidget *play_button;
+  GtkWidget *media_scale;    /* audio only */
+  GtkWidget *media_time;     /* audio only */
+  GtkWidget *media_error;
+  gboolean media_video;
+  GSubprocess *player;       /* audio: dory-player --audio */
+  GDataInputStream *player_out;
+  GCancellable *player_cancel;
+  gboolean player_playing;
   GtkWidget *name_label;
   GtkWidget *grid;
   GtkWidget *keys[N_ROWS];
@@ -273,9 +285,304 @@ show_texture (DoryPreview *self, GdkTexture *texture)
   gtk_widget_set_visible (self->icon, FALSE);
 }
 
+/* ------------------------------------------------------------------ */
+/* Audio and video playback                                             */
+/* ------------------------------------------------------------------ */
+
+/* dory-player in the build tree next to this binary, then relative to
+ * it (relocated installs such as an AppImage), then where meson put it. */
+static char *
+player_path (void)
+{
+  static char *path;
+  static gboolean looked;
+
+  if (looked)
+    return path;
+  looked = TRUE;
+
+  g_autofree char *exe = g_file_read_link ("/proc/self/exe", NULL);
+  g_autofree char *dir = exe ? g_path_get_dirname (exe) : NULL;
+  char *candidates[] = {
+    dir ? g_build_filename (dir, "dory-player", NULL) : NULL,
+    dir ? g_build_filename (dir, "..", "libexec", "dory-player", NULL) : NULL,
+    g_build_filename (DORY_LIBEXECDIR, "dory-player", NULL),
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS (candidates); i++)
+    {
+      if (path == NULL && candidates[i] != NULL
+          && g_file_test (candidates[i], G_FILE_TEST_IS_EXECUTABLE))
+        path = g_steal_pointer (&candidates[i]);
+      g_free (candidates[i]);
+    }
+  return path;
+}
+
+static void
+media_show_error (DoryPreview *self, const char *message)
+{
+  gtk_label_set_text (GTK_LABEL (self->media_error), message);
+  gtk_widget_set_visible (self->media_error, TRUE);
+}
+
+static void
+media_set_playing (DoryPreview *self, gboolean playing)
+{
+  self->player_playing = playing;
+  gtk_button_set_icon_name (GTK_BUTTON (self->play_button),
+                            playing ? "media-playback-pause-symbolic"
+                                    : "media-playback-start-symbolic");
+  gtk_widget_set_tooltip_text (self->play_button, playing ? "Pause" : "Play");
+}
+
+static char *
+format_time (gint64 usec)
+{
+  gint64 s = MAX (usec, 0) / G_USEC_PER_SEC;
+
+  if (s >= 3600)
+    return g_strdup_printf ("%" G_GINT64_FORMAT ":%02d:%02d", s / 3600,
+                            (int) (s / 60 % 60), (int) (s % 60));
+  return g_strdup_printf ("%d:%02d", (int) (s / 60), (int) (s % 60));
+}
+
+/* Stops the audio player, if one runs.  Killing is fine: it holds no
+ * state worth keeping. */
+static void
+player_stop (DoryPreview *self)
+{
+  if (self->player_cancel != NULL)
+    g_cancellable_cancel (self->player_cancel);
+  g_clear_object (&self->player_cancel);
+  g_clear_object (&self->player_out);
+  if (self->player != NULL)
+    g_subprocess_force_exit (self->player);
+  g_clear_object (&self->player);
+}
+
+static void
+player_send (DoryPreview *self, const char *command)
+{
+  if (self->player == NULL)
+    return;
+  GOutputStream *in = g_subprocess_get_stdin_pipe (self->player);
+  g_autofree char *line = g_strconcat (command, "\n", NULL);
+  /* A short write to a pipe that poll says is writable does not block.
+   * When the player is gone the write fails (SIGPIPE is ignored, see
+   * main.c) and its closed stdout ends playback anyway. */
+  if (g_pollable_output_stream_is_writable (G_POLLABLE_OUTPUT_STREAM (in)))
+    g_output_stream_write_all (in, line, strlen (line), NULL, NULL, NULL);
+}
+
+typedef struct
+{
+  DoryPreview *self;
+  GCancellable *cancel;
+} PlayerRead;
+
+static void player_read_next (DoryPreview *self);
+
+static void
+player_waited_cb (GObject *source, GAsyncResult *res, gpointer data)
+{
+  PlayerRead *pr = data;
+  GSubprocess *proc = G_SUBPROCESS (source);
+
+  if (g_subprocess_wait_finish (proc, res, NULL)
+      && !g_cancellable_is_cancelled (pr->cancel)
+      && !g_subprocess_get_successful (proc))
+    {
+      /* Not cancelled, so this is still the current player's run (a new
+       * one cancels the old run first). */
+      media_show_error (pr->self, "The player stopped unexpectedly.");
+    }
+  g_object_unref (pr->cancel);
+  g_object_unref (pr->self);
+  g_free (pr);
+}
+
+static void
+player_line (DoryPreview *self, const char *line)
+{
+  if (g_str_has_prefix (line, "pos "))
+    {
+      char *end = NULL;
+      gint64 ts = g_ascii_strtoll (line + 4, &end, 10);
+      gint64 duration = g_ascii_strtoll (end, &end, 10);
+      gboolean playing = g_ascii_strtoll (end, NULL, 10) != 0;
+      g_autofree char *now = format_time (ts);
+      g_autofree char *total = format_time (duration);
+      g_autofree char *text = g_strdup_printf ("%s / %s", now, total);
+
+      if (duration > 0)
+        {
+          gtk_range_set_range (GTK_RANGE (self->media_scale), 0, (double) duration);
+          gtk_range_set_value (GTK_RANGE (self->media_scale), (double) ts);
+          gtk_widget_set_sensitive (self->media_scale, TRUE);
+        }
+      gtk_label_set_text (GTK_LABEL (self->media_time), text);
+      media_set_playing (self, playing);
+    }
+  else if (strcmp (line, "ended") == 0)
+    media_set_playing (self, FALSE);
+  else if (g_str_has_prefix (line, "error "))
+    {
+      g_autofree char *text = g_strdup_printf ("Cannot play: %s", line + 6);
+      media_show_error (self, text);
+    }
+}
+
+static void
+player_read_cb (GObject *source, GAsyncResult *res, gpointer data)
+{
+  PlayerRead *pr = data;
+  g_autofree char *line = g_data_input_stream_read_line_finish (G_DATA_INPUT_STREAM (source),
+                                                                res, NULL, NULL);
+  DoryPreview *self = pr->self;
+
+  if (g_cancellable_is_cancelled (pr->cancel))
+    {
+      g_object_unref (pr->cancel);
+      g_object_unref (pr->self);
+      g_free (pr);
+      return;
+    }
+  if (line == NULL)
+    {
+      /* The player exited: find out how. */
+      GSubprocess *proc = self->player;
+      g_clear_object (&self->player_out);
+      self->player = NULL;
+      media_set_playing (self, FALSE);
+      g_subprocess_wait_async (proc, pr->cancel, player_waited_cb, pr);
+      g_object_unref (proc);
+      return;
+    }
+  player_line (self, line);
+  g_object_unref (pr->cancel);
+  g_object_unref (pr->self);
+  g_free (pr);
+  player_read_next (self);
+}
+
+static void
+player_read_next (DoryPreview *self)
+{
+  PlayerRead *pr = g_new0 (PlayerRead, 1);
+
+  pr->self = g_object_ref (self);
+  pr->cancel = g_object_ref (self->player_cancel);
+  g_data_input_stream_read_line_async (self->player_out, G_PRIORITY_DEFAULT,
+                                       pr->cancel, player_read_cb, pr);
+}
+
+static GSubprocess *
+player_spawn (DoryPreview *self, gboolean audio, GSubprocessFlags flags)
+{
+  const char *player = player_path ();
+  g_autofree char *path = g_file_get_path (self->file);
+  g_autoptr (GError) error = NULL;
+  GSubprocess *proc;
+
+  if (player == NULL || path == NULL)
+    return NULL;
+  if (audio)
+    proc = g_subprocess_new (flags, &error, player, "--audio", "--", path, NULL);
+  else
+    proc = g_subprocess_new (flags, &error, player, "--", path, NULL);
+  if (proc == NULL)
+    {
+      g_autofree char *text = g_strdup_printf ("Cannot play: %s", error->message);
+      media_show_error (self, text);
+    }
+  return proc;
+}
+
+static void
+on_play_clicked (GtkButton *button, gpointer data)
+{
+  DoryPreview *self = data;
+
+  if (self->file == NULL)
+    return;
+  gtk_widget_set_visible (self->media_error, FALSE);
+
+  if (self->media_video)
+    {
+      /* Its own window, which lives on its own; GSubprocess reaps it. */
+      g_autoptr (GSubprocess) proc =
+        player_spawn (self, FALSE, G_SUBPROCESS_FLAGS_NONE);
+      return;
+    }
+
+  if (self->player != NULL)
+    {
+      player_send (self, self->player_playing ? "pause" : "play");
+      return;
+    }
+  player_stop (self);   /* a finished run's leftovers */
+  self->player = player_spawn (self, TRUE,
+                               G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE);
+  if (self->player == NULL)
+    return;
+  self->player_cancel = g_cancellable_new ();
+  self->player_out = g_data_input_stream_new (g_subprocess_get_stdout_pipe (self->player));
+  player_read_next (self);
+  media_set_playing (self, TRUE);
+}
+
+static gboolean
+on_scale_change_value (GtkRange *range, GtkScrollType scroll, double value, gpointer data)
+{
+  DoryPreview *self = data;
+  g_autofree char *command = NULL;
+
+  if (self->player == NULL)
+    return TRUE;
+  command = g_strdup_printf ("seek %" G_GINT64_FORMAT, (gint64) value);
+  player_send (self, command);
+  return FALSE;
+}
+
+static void
+media_offer (DoryPreview *self, gboolean video)
+{
+  if (player_path () == NULL)
+    return;
+  self->media_video = video;
+  media_set_playing (self, FALSE);
+  gtk_widget_set_tooltip_text (self->play_button, video ? "Play in a window" : "Play");
+  gtk_widget_set_visible (self->media_scale, !video);
+  gtk_widget_set_visible (self->media_time, !video);
+  gtk_widget_set_sensitive (self->media_scale, FALSE);
+  gtk_range_set_value (GTK_RANGE (self->media_scale), 0);
+  gtk_label_set_text (GTK_LABEL (self->media_time), "");
+  gtk_widget_set_visible (self->media_box, TRUE);
+}
+
+static void
+media_reset (DoryPreview *self)
+{
+  player_stop (self);
+  self->player_playing = FALSE;
+  gtk_widget_set_visible (self->media_box, FALSE);
+  gtk_widget_set_visible (self->media_error, FALSE);
+}
+
+/* Hidden pane, closed window: stop the sound. */
+static void
+on_preview_unmap (GtkWidget *widget, gpointer data)
+{
+  DoryPreview *self = DORY_PREVIEW (widget);
+
+  if (self->player_playing)
+    player_send (self, "pause");
+}
+
 static void
 preview_reset (DoryPreview *self)
 {
+  media_reset (self);
   if (self->cancellable != NULL)
     g_cancellable_cancel (self->cancellable);
   g_clear_object (&self->cancellable);
@@ -1718,7 +2025,10 @@ show_info (DoryPreview *self, GFile *file, GFileInfo *info)
       start_exiv2 (self, file, path);
     }
   else if (mime_has_prefix (ct, "video/") || mime_has_prefix (ct, "audio/"))
-    start_ffprobe (self, file, path);
+    {
+      start_ffprobe (self, file, path);
+      media_offer (self, mime_has_prefix (ct, "video/"));
+    }
   if (path[0] == '/')
     start_scripts (self, file, path, ct);
 }
@@ -1804,6 +2114,7 @@ dory_preview_dispose (GObject *object)
 {
   DoryPreview *self = DORY_PREVIEW (object);
 
+  player_stop (self);
   if (self->cancellable != NULL)
     g_cancellable_cancel (self->cancellable);
   g_clear_object (&self->cancellable);
@@ -1897,6 +2208,30 @@ dory_preview_init (DoryPreview *self)
   gtk_widget_set_halign (self->icon, GTK_ALIGN_CENTER);
   gtk_widget_set_visible (self->icon, FALSE);
   gtk_box_append (GTK_BOX (box), self->icon);
+
+  self->media_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+  gtk_widget_add_css_class (self->media_box, "dory-media");
+  self->play_button = gtk_button_new_from_icon_name ("media-playback-start-symbolic");
+  gtk_widget_add_css_class (self->play_button, "flat");
+  g_signal_connect (self->play_button, "clicked", G_CALLBACK (on_play_clicked), self);
+  gtk_box_append (GTK_BOX (self->media_box), self->play_button);
+  self->media_scale = gtk_scale_new (GTK_ORIENTATION_HORIZONTAL, NULL);
+  gtk_scale_set_draw_value (GTK_SCALE (self->media_scale), FALSE);
+  gtk_widget_set_hexpand (self->media_scale, TRUE);
+  gtk_widget_set_valign (self->media_scale, GTK_ALIGN_CENTER);
+  g_signal_connect (self->media_scale, "change-value", G_CALLBACK (on_scale_change_value), self);
+  gtk_box_append (GTK_BOX (self->media_box), self->media_scale);
+  self->media_time = gtk_label_new ("");
+  gtk_widget_add_css_class (self->media_time, "numeric");
+  gtk_widget_add_css_class (self->media_time, "dim-label");
+  gtk_box_append (GTK_BOX (self->media_box), self->media_time);
+  gtk_widget_set_visible (self->media_box, FALSE);
+  gtk_box_append (GTK_BOX (box), self->media_box);
+  self->media_error = new_label (TRUE, TRUE);
+  gtk_widget_add_css_class (self->media_error, "dim-label");
+  gtk_widget_set_visible (self->media_error, FALSE);
+  gtk_box_append (GTK_BOX (box), self->media_error);
+  g_signal_connect (self, "unmap", G_CALLBACK (on_preview_unmap), NULL);
 
   self->text_label = new_label (TRUE, TRUE);
   gtk_widget_add_css_class (self->text_label, "monospace");

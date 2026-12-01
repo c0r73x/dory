@@ -2,6 +2,8 @@
 #include "config.h"
 #include "dory-app.h"
 
+#include <signal.h>
+
 int
 main (int argc, char **argv)
 {
@@ -14,6 +16,9 @@ main (int argc, char **argv)
                                            : g_strdup ("no-portals");
   g_setenv ("GDK_DEBUG", value, TRUE);
   g_setenv ("GTK_USE_PORTAL", "0", TRUE);
+
+  /* Writes to a helper that died (dory-player) must fail, not kill us. */
+  signal (SIGPIPE, SIG_IGN);
 
   g_set_prgname ("dory");
   g_set_application_name ("Dory");

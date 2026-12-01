@@ -27,6 +27,8 @@ glib_req = '>= 2.80'
 gio_dep = dependency('gio-unix-2.0', version: glib_req)
 gtk_dep = dependency('gtk4', version: '>= 4.14')
 gtk_wayland_dep = dependency('gtk4-wayland', version: '>= 4.14')
+# Only for dory-player (audio/video in the preview); without it, no playback.
+gst_dep = dependency('gstreamer-1.0', required: get_option('player'))
 
 add_project_arguments(
   '-DGLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_2_80',
@@ -38,6 +40,7 @@ conf.set_quoted('DORY_VERSION', meson.project_version())
 conf.set_quoted('DORY_APP_ID', 'io.github.c0r73x.Dory')
 conf.set_quoted('DORY_PORTAL_BUS_NAME', 'org.freedesktop.impl.portal.desktop.dory')
 conf.set_quoted('DORY_BINDIR', get_option('prefix') / get_option('bindir'))
+conf.set_quoted('DORY_LIBEXECDIR', get_option('prefix') / get_option('libexecdir'))
 configure_file(output: 'config.h', configuration: conf)
 config_inc = include_directories('.')
 

@@ -32,3 +32,11 @@ executable('dory', dory_sources,
                  dependency('gdk-pixbuf-2.0')],
   include_directories: config_inc,
   install: true)
+
+if gst_dep.found()
+  executable('dory-player', 'player.c',
+    dependencies: [gtk_dep, gio_dep, gst_dep],
+    include_directories: config_inc,
+    install: true,
+    install_dir: get_option('libexecdir'))
+endif

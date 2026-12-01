@@ -1,0 +1,2 @@
+option('player', type: 'feature', value: 'auto',
+  description: 'Build dory-player (GStreamer) for audio and video playback in the preview')
