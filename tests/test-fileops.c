@@ -1639,6 +1639,94 @@ test_conflict_replace_dangling_symlink (void)
   fixture_clear (&f);
 }
 
+/* Replacing a symlink to a folder replaces the link; rsync must not follow
+ * it and write into the folder it points to. */
+static void
+check_replace_symlink_to_dir (DoryJobKind kind)
+{
+  Fixture f;
+  g_autoptr(DoryJob) job = NULL;
+  g_autofree char *outside = NULL;
+  GList *sources;
+
+  conflict_setup (&f);
+  {
+    g_autofree char *old = join (f.dst, "a.txt");
+    g_assert_cmpint (g_unlink (old), ==, 0);
+  }
+  put_dir (f.t.path, "outside");
+  outside = join (f.t.path, "outside");
+  put_link (f.dst, "a.txt", outside);
+
+  sources = sources_in (f.src, "a.txt", NULL);
+  job = job_new (kind, sources, f.dst);
+  dory_job_set_force_rsync (job, TRUE);
+  dory_job_set_default_conflict_action (job, DORY_CONFLICT_REPLACE);
+  run_ok (job);
+
+  g_assert_false (is_symlink (f.dst, "a.txt"));
+  assert_contents (f.dst, "a.txt", "new");
+  check (!exists (outside, "a.txt"), "REPLACE wrote into the symlinked folder %s", outside);
+  assert_results (job, f.dst, NAMES ("a.txt"));
+  dory_file_list_free (sources);
+  fixture_clear (&f);
+}
+
+static void
+test_conflict_replace_symlink_to_dir (void)
+{
+  check_replace_symlink_to_dir (DORY_JOB_COPY);
+}
+
+static void
+test_conflict_move_replace_symlink_to_dir (void)
+{
+  check_replace_symlink_to_dir (DORY_JOB_MOVE);
+}
+
+/* "link/dir" into "real/dir/sub" where link -> real: the same folder under
+ * another path is still the folder itself. */
+static void
+check_into_itself_via_symlink (DoryJobKind kind)
+{
+  Fixture f;
+  g_autoptr(DoryJob) job = NULL;
+  g_autofree char *before = NULL;
+  g_autofree char *after = NULL;
+  g_autofree char *dest = NULL;
+  g_autofree char *via = NULL;
+  GList *sources;
+
+  fixture_init (&f);
+  build_sample (f.src);
+  put_link (f.t.path, "via", f.src);
+  via = join (f.t.path, "via");
+  dest = join (f.src, "dir/sub");
+  before = snapshot (f.t.path);
+
+  sources = sources_in (via, "dir", NULL);
+  job = job_new (kind, sources, dest);
+  dory_job_set_force_rsync (job, TRUE);
+  run_expect_error (job, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+  after = snapshot (f.t.path);
+  g_assert_cmpstr (before, ==, after);
+  assert_results (job, dest, NO_NAMES);
+  dory_file_list_free (sources);
+  fixture_clear (&f);
+}
+
+static void
+test_copy_into_itself_via_symlink (void)
+{
+  check_into_itself_via_symlink (DORY_JOB_COPY);
+}
+
+static void
+test_move_into_itself_via_symlink (void)
+{
+  check_into_itself_via_symlink (DORY_JOB_MOVE);
+}
+
 static void
 check_keep_both (DoryJobKind kind)
 {
@@ -2323,6 +2411,12 @@ main (int argc, char **argv)
   g_test_add_func ("/fileops/conflict/replace-type-change", test_conflict_replace_type_change);
   g_test_add_func ("/fileops/conflict/replace-dangling-symlink",
                    test_conflict_replace_dangling_symlink);
+  g_test_add_func ("/fileops/conflict/replace-symlink-to-dir",
+                   test_conflict_replace_symlink_to_dir);
+  g_test_add_func ("/fileops/conflict/move-replace-symlink-to-dir",
+                   test_conflict_move_replace_symlink_to_dir);
+  g_test_add_func ("/fileops/copy/into-itself-via-symlink", test_copy_into_itself_via_symlink);
+  g_test_add_func ("/fileops/move/into-itself-via-symlink", test_move_into_itself_via_symlink);
   g_test_add_func ("/fileops/conflict/keep-both", test_conflict_keep_both);
   g_test_add_func ("/fileops/conflict/per-source-overrides-default",
                    test_conflict_per_source_overrides_default);
