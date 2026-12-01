@@ -1,0 +1,33 @@
+# Dory
+
+*Fish are friends, not food.*
+
+A small GTK4 file manager that is also an `xdg-desktop-portal` file chooser.
+Plain C, GTK4 and GIO; no libadwaita.  It uses your GTK theme.
+
+## Build
+
+```sh
+meson setup build
+ninja -C build
+./build/src/dory            # file manager
+./build/src/dory --portal   # FileChooser portal backend
+```
+
+## Use as file picker
+
+Install (`ninja -C build install`), then in
+`~/.config/xdg-desktop-portal/<desktop>-portals.conf` set
+
+```ini
+[preferred]
+org.freedesktop.impl.portal.FileChooser=dory;gtk
+```
+
+and restart `xdg-desktop-portal`.  Every other portal stays as it was.
+
+## Runtime dependencies
+
+GTK ≥ 4.14, GLib ≥ 2.80, rsync, udisks2 (`udisksctl`), util-linux (`lsblk`),
+coreutils, `fd` or `plocate`.  Optional: tumbler (thumbnails), exiv2 (EXIF),
+ffmpeg (`ffprobe`, video details).
