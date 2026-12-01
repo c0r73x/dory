@@ -571,6 +571,20 @@ trash_item_free (gpointer data)
   g_free (item);
 }
 
+/* A trash directory, whether or not the model's first scan has run yet. */
+static gboolean
+is_trash_dir (const char *dir)
+{
+  if (trash.dirs != NULL && g_hash_table_contains (trash.dirs, dir))
+    return TRUE;
+
+  g_autoptr (GPtrArray) specs = collect_trash_dirs ();
+  for (guint i = 0; i < specs->len; i++)
+    if (strcmp (((TrashDirSpec *) g_ptr_array_index (specs, i))->path, dir) == 0)
+      return TRUE;
+  return FALSE;
+}
+
 /* @path is @dir/@sub/<name> for a known trash directory @dir: never act on
  * anything outside the trash directories. */
 static gboolean
@@ -590,7 +604,7 @@ is_in_trash_subdir (const char *path, const char *sub)
 
   return strcmp (parent_name, sub) == 0
          && strcmp (name, ".") != 0 && strcmp (name, "..") != 0 && strcmp (name, "/") != 0
-         && trash.dirs != NULL && g_hash_table_contains (trash.dirs, dir);
+         && is_trash_dir (dir);
 }
 
 /* Copy what the worker needs out of the GFileInfos (main thread). */

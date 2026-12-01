@@ -1103,6 +1103,13 @@ plan_item (Worker *w, GFile *source, GHashTable *claimed)
   g_autofree char *basename = g_file_get_basename (source);
   g_autoptr (GFile) parent = g_file_get_parent (source);
   gboolean in_parent = parent != NULL && g_file_equal (parent, job->dest_dir);
+  if (!in_parent && parent != NULL)
+    {
+      /* The destination may be a symlinked path to the same folder. */
+      g_autofree char *a = canonical_path (parent, TRUE);
+      g_autofree char *b = canonical_path (job->dest_dir, TRUE);
+      in_parent = a != NULL && b != NULL && strcmp (a, b) == 0;
+    }
 
   if (in_parent && job->kind == DORY_JOB_MOVE)
     {
@@ -1603,6 +1610,9 @@ dory_job_run_async (DoryJob             *job,
     }
 
   inner = g_task_new (job, cancellable, on_worker_done, g_steal_pointer (&outer));
+  /* The worker decides: a cancel that lands after the last item finished
+   * must not turn a completed job into a cancelled one. */
+  g_task_set_check_cancellable (inner, FALSE);
   g_task_set_source_tag (inner, dory_job_run_async);
   g_task_set_task_data (inner, w, (GDestroyNotify) worker_free);
   g_task_run_in_thread (inner, worker_thread);

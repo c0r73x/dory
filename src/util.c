@@ -1,6 +1,7 @@
 /* util.c: small GIO-only helpers shared by every module. */
 #include "util.h"
 
+#include <errno.h>
 #include <glib/gstdio.h>
 #include <string.h>
 

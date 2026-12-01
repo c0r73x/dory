@@ -517,20 +517,28 @@ build_results (PickerOptions *o, GPtrArray *uris)
     g_variant_builder_add (&results, "{sv}", "current_filter",
                            g_ptr_array_index (o->filter_variants, o->current_filter));
 
-  /* OpenFile results carry "writable" (default false); files opened from
-   * this chooser get write access. */
+  /* OpenFile results carry "writable" (default false).  Like
+   * xdg-desktop-portal-gtk, grant write access: an editor that opens a file
+   * expects to save it back. */
   if (o->kind == PICKER_OPEN_FILE)
     g_variant_builder_add (&results, "{sv}", "writable", g_variant_new_boolean (TRUE));
 
   return g_variant_builder_end (&results);
 }
 
-/* "name (n).ext" for the n-th copy of @name ("archive (2).tar.gz"). */
+/* "name (n).ext" for the n-th copy of @name: "report.v2 (2).pdf",
+ * "archive (2).tar.gz", ".bashrc (2)". */
 static char *
 numbered_name (const char *name, guint n)
 {
-  const char *dot = strchr (name + (name[0] == '.' ? 1 : 0), '.');
+  const char *dot = strrchr (name, '.');
 
+  if (dot != NULL && dot > name)
+    {
+      const char *before = dot - 4;
+      if (before > name && g_ascii_strncasecmp (before, ".tar", 4) == 0)
+        dot = before;
+    }
   if (dot == NULL || dot == name)
     return g_strdup_printf ("%s (%u)", name, n);
   return g_strdup_printf ("%.*s (%u)%s", (int) (dot - name), name, n, dot);

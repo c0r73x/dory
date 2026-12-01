@@ -740,7 +740,7 @@ dory_fileops_delete (GtkWindow *parent, GList *files,
   gtk_alert_dialog_set_detail (dialog, "Deleted items cannot be restored.");
   gtk_alert_dialog_set_buttons (dialog, buttons);
   gtk_alert_dialog_set_cancel_button (dialog, 0);
-  gtk_alert_dialog_set_default_button (dialog, 1);
+  gtk_alert_dialog_set_default_button (dialog, 0);
   gtk_alert_dialog_set_modal (dialog, TRUE);
   gtk_alert_dialog_choose (dialog, parent, NULL, on_delete_confirmed, op);
 }
