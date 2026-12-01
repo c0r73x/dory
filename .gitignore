@@ -3,3 +3,9 @@ compile_commands.json
 .claude/
 build-usr/
 !data/icons/
+build-appimage/
+.flatpak-builder/
+build-flatpak/
+*.AppImage
+*.flatpak
+flatpak_app/

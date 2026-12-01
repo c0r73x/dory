@@ -1,0 +1,97 @@
+name: Release
+
+# A pushed v* tag builds the AppImage and the Flatpak bundle and attaches
+# them to the GitHub release for that tag.  A manual run builds both and
+# keeps them as workflow artifacts only.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            echo "version=${REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=git-${SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+  appimage:
+    name: AppImage
+    needs: version
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Build
+        run: build-aux/appimage/build-appimage.sh
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: appimage
+          path: Dory-${{ env.VERSION }}-x86_64.AppImage
+          if-no-files-found: error
+
+  flatpak:
+    name: Flatpak
+    needs: version
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+    env:
+      BUNDLE: dory-${{ needs.version.outputs.version }}.flatpak
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6.8
+        with:
+          manifest-path: build-aux/flatpak/io.github.c0r73x.Dory.json
+          bundle: ${{ env.BUNDLE }}
+          cache-key: flatpak-builder-${{ github.sha }}
+          upload-artifact: false
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: flatpak
+          path: ${{ env.BUNDLE }}
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: github.ref_type == 'tag'
+    needs: [appimage, flatpak]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3.0.5
+        with:
+          files: |
+            dist/*.AppImage
+            dist/*.flatpak
+          fail_on_unmatched_files: true

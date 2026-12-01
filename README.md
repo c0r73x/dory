@@ -113,6 +113,50 @@ ffmpeg (`ffprobe`, video details), GStreamer and its plugins (audio and
 video playback, built when found), a terminal (`$TERMINAL`).  On startup
 Dory prints to stderr which of these are missing and what stops working.
 
+## Packages
+
+Each release on the
+[releases page](https://github.com/c0r73x/dory/releases) has an AppImage
+(`Dory-<version>-x86_64.AppImage`) and a Flatpak bundle
+(`dory-<version>.flatpak`).  Both are the file manager only; they do not
+set up the file picker portal.
+
+The AppImage uses the programs installed on your system (rsync, `lsblk`,
+`udisksctl` and the rest under Runtime dependencies).  It has no audio
+or video playback in the preview.
+
+```sh
+chmod +x Dory-*-x86_64.AppImage
+./Dory-*-x86_64.AppImage
+```
+
+The Flatpak needs the GNOME runtime from Flathub and brings its own rsync
+and `fd`.  Inside the sandbox there is no `udisksctl`, `locate`, `exiv2`
+or terminal, so mounting drives, `locate` search, EXIF details and "open
+terminal here" do not work there.  Its settings and preview scripts are
+in `~/.var/app/io.github.c0r73x.Dory/config/dory/` instead of
+`~/.config/dory/`.
+
+```sh
+flatpak install --user dory-*.flatpak
+flatpak run io.github.c0r73x.Dory
+```
+
+For the file picker, install from source as under "Use as file picker".
+Or do it by hand with a `dory` you already have outside a sandbox (a
+source build or the AppImage): copy `data/dory.portal` to
+`/usr/share/xdg-desktop-portal/portals/`, and write
+`/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.dory.service`:
+
+```ini
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.dory
+Exec=/full/path/to/dory --portal
+```
+
+Then set `portals.conf` as above.  The Flatpak can't serve the portal: a
+sandboxed app can't take that D-Bus name.
+
 ## License
 
 MIT, see `LICENSE`.
