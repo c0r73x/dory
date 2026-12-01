@@ -1,15 +1,17 @@
 datadir = get_option('prefix') / get_option('datadir')
 
-install_data('dory.portal',
-  install_dir: datadir / 'xdg-desktop-portal' / 'portals')
+if get_option('portal')
+  install_data('dory.portal',
+    install_dir: datadir / 'xdg-desktop-portal' / 'portals')
 
-service_conf = configuration_data()
-service_conf.set('bindir', get_option('prefix') / get_option('bindir'))
-configure_file(
-  input: 'org.freedesktop.impl.portal.desktop.dory.service.in',
-  output: 'org.freedesktop.impl.portal.desktop.dory.service',
-  configuration: service_conf,
-  install_dir: datadir / 'dbus-1' / 'services')
+  service_conf = configuration_data()
+  service_conf.set('bindir', get_option('prefix') / get_option('bindir'))
+  configure_file(
+    input: 'org.freedesktop.impl.portal.desktop.dory.service.in',
+    output: 'org.freedesktop.impl.portal.desktop.dory.service',
+    configuration: service_conf,
+    install_dir: datadir / 'dbus-1' / 'services')
+endif
 
 install_data('io.github.c0r73x.Dory.desktop',
   install_dir: datadir / 'applications')

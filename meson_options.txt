@@ -1,0 +1,2 @@
+option('portal', type: 'boolean', value: true,
+  description: 'Install the xdg-desktop-portal FileChooser backend files (dory.portal and the D-Bus service)')
