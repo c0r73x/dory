@@ -69,6 +69,37 @@ flavor_index (DoryThumbSize size)
 /* Set once from tumbler's GetSupported reply, never modified afterwards. */
 static GHashTable *tumbler_mimes;
 
+typedef struct
+{
+  DoryThumbSupportedFunc func;
+  gpointer data;
+} SupportedWatch;
+
+static GArray *supported_watches;   /* of SupportedWatch */
+
+static void tumbler_ensure_checked (void);
+
+void
+dory_thumbnail_watch_supported (DoryThumbSupportedFunc func, gpointer data)
+{
+  SupportedWatch w = { func, data };
+
+  if (supported_watches == NULL)
+    supported_watches = g_array_new (FALSE, FALSE, sizeof (SupportedWatch));
+  g_array_append_val (supported_watches, w);
+}
+
+void
+dory_thumbnail_unwatch_supported (gpointer data)
+{
+  for (guint i = 0; supported_watches != NULL && i < supported_watches->len; i++)
+    if (g_array_index (supported_watches, SupportedWatch, i).data == data)
+      {
+        g_array_remove_index (supported_watches, i);
+        return;
+      }
+}
+
 static const char *const fallback_prefixes[] = {
   "image/",
   "video/",
@@ -106,6 +137,10 @@ dory_thumbnail_supported (const char *content_type)
 
   if (tumbler_mimes != NULL)
     return g_hash_table_contains (tumbler_mimes, mime);
+  /* Until tumbler's own list arrives (watchers are told), guess.  Ask
+   * for it now: a folder of types only tumbler knows would otherwise
+   * never make the request that fetches it. */
+  tumbler_ensure_checked ();
 
   for (gsize i = 0; i < G_N_ELEMENTS (fallback_types); i++)
     if (strcmp (mime, fallback_types[i]) == 0)
@@ -1117,10 +1152,22 @@ get_supported_cb (GObject *source, GAsyncResult *res, gpointer data)
       g_hash_table_unref (table);
       return;
     }
-  if (tumbler_mimes == NULL)
-    tumbler_mimes = table;
-  else
-    g_hash_table_unref (table);
+  if (tumbler_mimes != NULL)
+    {
+      g_hash_table_unref (table);
+      return;
+    }
+  tumbler_mimes = table;
+  /* Copied: a callback may unwatch. */
+  if (supported_watches != NULL && supported_watches->len > 0)
+    {
+      g_autoptr (GArray) watches = g_array_copy (supported_watches);
+      for (guint i = 0; i < watches->len; i++)
+        {
+          SupportedWatch *w = &g_array_index (watches, SupportedWatch, i);
+          w->func (w->data);
+        }
+    }
 }
 
 static void

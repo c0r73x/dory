@@ -69,6 +69,7 @@ struct _DoryBrowser
   GtkWidget *grid_scroll;
   GtkColumnView *column_view;
   GtkGridView *grid_view;
+  GtkEventController *rubberband_off;   /* weak; switched off for one press */
   GtkColumnViewColumn *columns[N_COLUMNS];
   GtkWidget *placeholder;
   GtkWidget *filter_revealer;
@@ -541,6 +542,26 @@ cell_bind (GtkSignalListItemFactory *factory, GObject *object, gpointer user_dat
 
   if (cell->column == COL_NAME)
     cell_update_classes (cell, root, info);
+}
+
+/* Tumbler's supported types arrived after cells were bound: those that
+ * were skipped for an unknown type can have thumbnails now. */
+static void
+on_thumb_types_known (gpointer data)
+{
+  DoryBrowser *self = data;
+  g_autoptr (GPtrArray) roots = g_hash_table_get_keys_as_ptr_array (self->bound_cells);
+
+  for (guint i = 0; i < roots->len; i++)
+    {
+      Cell *cell = cell_get (g_ptr_array_index (roots, i));
+
+      if (cell == NULL || cell->image == NULL)
+        continue;
+      if (cell->thumb_cancel)
+        g_cancellable_cancel (cell->thumb_cancel);
+      cell_bind (NULL, G_OBJECT (cell->item), self);
+    }
 }
 
 static void
@@ -2014,6 +2035,54 @@ on_secondary_pressed (GtkGestureClick *gesture, int n_press, double x, double y,
   emit_popup (self, view, x, y);
 }
 
+/* A press on a draggable item drags it.  GtkDragSource may only start
+ * 100 ms after the press, but the view's rubberband gesture starts at the
+ * drag threshold, so a quick drag would select instead.  For such a press
+ * the rubberband gesture is switched off until the next press.  This runs
+ * in the capture phase, before the gesture sees the press. */
+static void
+rubberband_for_press (DoryBrowser *self, GtkWidget *view, double x, double y)
+{
+  if (self->rubberband_off != NULL)
+    {
+      gtk_event_controller_set_propagation_phase (self->rubberband_off, GTK_PHASE_BUBBLE);
+      g_clear_weak_pointer (&self->rubberband_off);
+    }
+
+  gboolean on_source = FALSE;
+  GtkWidget *list = NULL;
+  for (GtkWidget *w = gtk_widget_pick (view, x, y, GTK_PICK_DEFAULT); w != NULL;
+       w = gtk_widget_get_parent (w))
+    {
+      if (g_object_get_data (G_OBJECT (w), "dory-drag-source") != NULL)
+        on_source = TRUE;
+      if (GTK_IS_LIST_VIEW (w) || GTK_IS_GRID_VIEW (w))
+        {
+          list = w;
+          break;
+        }
+      if (w == view)
+        break;
+    }
+  if (!on_source || list == NULL)
+    return;
+
+  /* The list's own plain GtkGestureDrag is its rubberband. */
+  g_autoptr (GListModel) controllers = gtk_widget_observe_controllers (list);
+  for (guint i = 0; i < g_list_model_get_n_items (controllers); i++)
+    {
+      g_autoptr (GtkEventController) controller = g_list_model_get_item (controllers, i);
+
+      if (G_OBJECT_TYPE (controller) == GTK_TYPE_GESTURE_DRAG
+          && gtk_event_controller_get_propagation_phase (controller) == GTK_PHASE_BUBBLE)
+        {
+          gtk_event_controller_set_propagation_phase (controller, GTK_PHASE_NONE);
+          g_set_weak_pointer (&self->rubberband_off, controller);
+          break;
+        }
+    }
+}
+
 static void
 on_primary_pressed (GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data)
 {
@@ -2022,6 +2091,8 @@ on_primary_pressed (GtkGestureClick *gesture, int n_press, double x, double y, g
   gboolean on_header = FALSE;
   guint pos = position_at (self, view, x, y, &on_header);
   GdkModifierType mods = gtk_event_controller_get_current_event_state (GTK_EVENT_CONTROLLER (gesture));
+
+  rubberband_for_press (self, view, x, y);
 
   /* A click on empty space clears the selection (rubberband still works). */
   if (pos == GTK_INVALID_LIST_POSITION && !on_header
@@ -2287,6 +2358,8 @@ dory_browser_dispose (GObject *object)
   DoryBrowser *self = DORY_BROWSER (object);
 
   clear_pending (self);
+  dory_thumbnail_unwatch_supported (self);
+  g_clear_weak_pointer (&self->rubberband_off);
   g_clear_handle_id (&self->status_idle, g_source_remove);
   g_clear_handle_id (&self->items_changed_idle, g_source_remove);
   g_clear_handle_id (&self->cut_refresh_idle, g_source_remove);
@@ -2402,6 +2475,7 @@ dory_browser_init (DoryBrowser *self)
 
   self->pending = g_hash_table_new_full (g_file_hash, (GEqualFunc) g_file_equal, g_object_unref, NULL);
   self->bound_cells = g_hash_table_new (NULL, NULL);
+  dory_thumbnail_watch_supported (on_thumb_types_known, self);
   self->changed_files = g_hash_table_new_full (g_file_hash, (GEqualFunc) g_file_equal,
                                                g_object_unref, NULL);
   self->kind = DORY_BROWSER_DIRECTORY;

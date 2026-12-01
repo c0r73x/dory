@@ -553,6 +553,8 @@ dory_dnd_add_drag_source (GtkWidget *widget, DoryDndFilesFunc func, gpointer use
   g_signal_connect_data (source, "prepare", G_CALLBACK (on_drag_prepare), data,
                          (GClosureNotify) (void (*) (void)) g_free, 0);
   gtk_widget_add_controller (widget, GTK_EVENT_CONTROLLER (source));
+  /* Lets a view find out whether a press landed on something draggable. */
+  g_object_set_data (G_OBJECT (widget), "dory-drag-source", source);
 }
 
 /* ------------------------------------------------------------------ */

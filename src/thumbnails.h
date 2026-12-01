@@ -42,4 +42,10 @@ GdkTexture *dory_thumbnail_lookup (GFile             *file,
  * video, pdf, ...).  Used to avoid useless requests. */
 gboolean dory_thumbnail_supported (const char *content_type);
 
+/* Called when tumbler's list of supported types arrives, which can be
+ * after the first folder was shown: views should ask again then. */
+typedef void (*DoryThumbSupportedFunc) (gpointer data);
+void dory_thumbnail_watch_supported (DoryThumbSupportedFunc func, gpointer data);
+void dory_thumbnail_unwatch_supported (gpointer data);
+
 G_END_DECLS
