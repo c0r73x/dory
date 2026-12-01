@@ -14,6 +14,7 @@
 #define REFRESH_DEBOUNCE_MS  500
 #define MONITOR_RESTART_S    5
 #define MONITOR_MAX_RESTARTS 5
+#define MONITOR_STABLE_S 60
 #define MAX_DEPTH            16
 
 struct _DoryDrive
@@ -456,6 +457,7 @@ static struct
   GListStore *store;
   GSubprocess *monitor;
   guint monitor_restarts;
+  gint64 monitor_started;   /* monotonic µs */
   guint debounce_id;
   gboolean refreshing;
   gboolean refresh_pending;
@@ -568,6 +570,11 @@ monitor_stopped (void)
       g_clear_object (&drives.monitor);
     }
 
+  /* A monitor that ran for a while exited for an outside reason (udisks
+   * restarted on an update, suspend); only quick failures count. */
+  if (g_get_monotonic_time () - drives.monitor_started > MONITOR_STABLE_S * G_USEC_PER_SEC)
+    drives.monitor_restarts = 0;
+
   if (drives.monitor_restarts >= MONITOR_MAX_RESTARTS)
     {
       g_warning ("udisksctl monitor keeps exiting; drives are no longer refreshed automatically");
@@ -606,6 +613,7 @@ monitor_start (void)
   g_autoptr (GError) error = NULL;
 
   g_subprocess_launcher_set_child_setup (launcher, monitor_child_setup, NULL, NULL);
+  drives.monitor_started = g_get_monotonic_time ();
   drives.monitor = g_subprocess_launcher_spawnv (launcher, argv, &error);
   if (drives.monitor == NULL)
     {
@@ -754,7 +762,7 @@ dory_drive_unmount_finish (DoryDrive *drive, GAsyncResult *result, GError **erro
 
 typedef struct
 {
-  GPtrArray *to_unmount; /* char* device paths */
+  GPtrArray *to_unmount; /* char* steps: "unmount\t/dev/x" or "lock\t/dev/y" */
   guint next;
 } EjectData;
 
@@ -809,8 +817,10 @@ eject_next (GTask *task)
 
   if (eject->next < eject->to_unmount->len)
     {
-      const char *device = eject->to_unmount->pdata[eject->next++];
-      const char *argv[] = { "udisksctl", "unmount", "-b", device, NULL };
+      const char *step = eject->to_unmount->pdata[eject->next++];
+      const char *tab = strchr (step, '\t');
+      g_autofree char *verb = g_strndup (step, (gsize) (tab - step));
+      const char *argv[] = { "udisksctl", verb, "-b", tab + 1, NULL };
       command_run_async (argv, eject_step_cb, task);
       return;
     }
@@ -834,19 +844,36 @@ eject_lsblk_cb (GObject *source, GAsyncResult *result, gpointer user_data)
       return;
     }
 
-  /* Every mounted filesystem whose whole disk is the drive's parent;
-   * children (e.g. partitions) come after their parent in lsblk output, so
-   * unmount in reverse order. */
+  /* Every mounted filesystem whose whole disk is the drive's parent, and
+   * every unlocked LUKS container on it (the mapping keeps the disk busy,
+   * so power-off would fail).  Children come after their parent in lsblk
+   * output, so walk it backwards: a filesystem inside a container is
+   * unmounted before the container is locked. */
   g_autoptr (GPtrArray) entries = lsblk_parse (output);
   g_autoptr (GHashTable) by_name = lsblk_index (entries);
   for (guint i = entries->len; i-- > 0;)
     {
       GHashTable *entry = entries->pdata[i];
-      if (entry_get (entry, "MOUNTPOINT")[0] != '/')
+      gboolean mounted = entry_get (entry, "MOUNTPOINT")[0] == '/';
+      gboolean crypt = strcmp (entry_get (entry, "TYPE"), "crypt") == 0;
+      if (!mounted && !crypt)
         continue;
       g_autofree char *top = entry_path (entry_top (by_name, entry));
-      if (strcmp (top, drive->parent) == 0)
-        g_ptr_array_add (eject->to_unmount, entry_path (entry));
+      if (strcmp (top, drive->parent) != 0)
+        continue;
+      if (mounted)
+        {
+          g_autofree char *path = entry_path (entry);
+          g_ptr_array_add (eject->to_unmount, g_strconcat ("unmount\t", path, NULL));
+        }
+      /* udisksctl locks the encrypted device (the container's parent), not
+       * the /dev/mapper node. */
+      GHashTable *backing = g_hash_table_lookup (by_name, entry_get (entry, "PKNAME"));
+      if (crypt && backing != NULL)
+        {
+          g_autofree char *path = entry_path (backing);
+          g_ptr_array_add (eject->to_unmount, g_strconcat ("lock\t", path, NULL));
+        }
     }
 
   eject_next (g_steal_pointer (&task));

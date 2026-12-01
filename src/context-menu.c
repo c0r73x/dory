@@ -159,25 +159,62 @@ launch_group_free (LaunchGroup *group)
   g_free (group);
 }
 
-void
-dory_open_files (GtkWindow *parent, GList *files)
+typedef struct
 {
+  GtkWindow *parent;   /* weak */
+  GList *files;        /* GFile*, owned */
+  GPtrArray *types;    /* char*, one per file */
+} OpenData;
+
+static void
+open_data_free (gpointer data)
+{
+  OpenData *od = data;
+
+  g_clear_weak_pointer (&od->parent);
+  dory_file_list_free (od->files);
+  g_clear_pointer (&od->types, g_ptr_array_unref);
+  g_free (od);
+}
+
+/* Worker thread: content types can need a read (ambiguous names, slow
+ * FUSE mounts); keep that off the main loop. */
+static void
+open_types_thread (GTask *task, gpointer source_object, gpointer task_data,
+                   GCancellable *cancellable)
+{
+  OpenData *od = task_data;
+
+  for (GList *l = od->files; l != NULL; l = l->next)
+    g_ptr_array_add (od->types, file_content_type (l->data));
+  g_task_return_boolean (task, TRUE);
+}
+
+static void
+open_types_done (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  OpenData *od = g_task_get_task_data (G_TASK (result));
+  GtkWindow *parent = od->parent;
   GList *groups = NULL;
   GList *no_app = NULL;
-  g_autofree char *no_app_type = NULL;
+  GPtrArray *no_app_types = g_ptr_array_new ();
+  guint i = 0;
 
-  for (GList *l = files; l != NULL; l = l->next)
+  for (GList *l = od->files; l != NULL; l = l->next, i++)
     {
       GFile *file = l->data;
-      g_autofree char *type = file_content_type (file);
+      const char *type = od->types->pdata[i];
       g_autoptr (GAppInfo) app = g_app_info_get_default_for_type (type, !g_file_is_native (file));
       LaunchGroup *group = NULL;
 
       if (app == NULL)
         {
           no_app = g_list_prepend (no_app, file);
-          if (no_app_type == NULL)
-            no_app_type = g_steal_pointer (&type);
+          gboolean seen = FALSE;
+          for (guint j = 0; j < no_app_types->len; j++)
+            seen = seen || g_content_type_equals (no_app_types->pdata[j], type);
+          if (!seen)
+            g_ptr_array_add (no_app_types, (gpointer) type);
           continue;
         }
 
@@ -208,13 +245,38 @@ dory_open_files (GtkWindow *parent, GList *files)
       no_app = g_list_reverse (no_app);
       g_autofree char *what = describe_files (no_app);
       g_autofree char *primary = g_strdup_printf ("Could not open %s", what);
-      g_autofree char *description = g_content_type_get_description (no_app_type);
+      g_autoptr (GString) descriptions = g_string_new (NULL);
+      for (guint j = 0; j < no_app_types->len; j++)
+        {
+          g_autofree char *d = g_content_type_get_description (no_app_types->pdata[j]);
+          if (j > 0)
+            g_string_append (descriptions, j + 1 == no_app_types->len ? " or " : ", ");
+          g_string_append_printf (descriptions, "“%s”", d);
+        }
       g_autoptr (GError) error = g_error_new (G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
-                                              "No application is set to open “%s” files.",
-                                              description);
+                                              "No application is set to open %s files.",
+                                              descriptions->str);
       dory_show_error (parent, primary, error);
       g_list_free (no_app);
     }
+  g_ptr_array_unref (no_app_types);
+}
+
+void
+dory_open_files (GtkWindow *parent, GList *files)
+{
+  if (files == NULL)
+    return;
+
+  OpenData *od = g_new0 (OpenData, 1);
+  g_set_weak_pointer (&od->parent, parent);
+  od->files = dory_file_list_copy (files);
+  od->types = g_ptr_array_new_with_free_func (g_free);
+
+  g_autoptr (GTask) task = g_task_new (NULL, NULL, open_types_done, NULL);
+  g_task_set_source_tag (task, dory_open_files);
+  g_task_set_task_data (task, od, open_data_free);
+  g_task_run_in_thread (task, open_types_thread);
 }
 
 void

@@ -477,9 +477,16 @@ clear_queue (GQueue *queue)
 static void
 navigate (DoryFrame *self, Place *place, GFile *select)
 {
-  if (self->current && place_equal (self->current, place) && !self->searching)
+  if (self->current && place_equal (self->current, place))
     {
       place_free (place);
+      if (self->searching)
+        {
+          /* Back to the folder being searched: no new history entry. */
+          stop_search_silently (self);
+          show_place (self, self->current, select);
+          return;
+        }
       if (select)
         {
           GList one = { .data = select };
@@ -812,7 +819,9 @@ action_custom_action (GSimpleAction *action, GVariant *param, gpointer user_data
 }
 
 /* Find a terminal: $TERMINAL, xdg-terminal-exec, then common ones. */
-static char *
+/* argv of the terminal to run: $TERMINAL (which may carry arguments,
+ * e.g. "kitty -1"), else the first known terminal on $PATH. */
+static GStrv
 find_terminal (void)
 {
   static const char *const candidates[] = {
@@ -823,15 +832,27 @@ find_terminal (void)
 
   if (env && *env)
     {
-      char *path = g_find_program_in_path (env);
-      if (path)
-        return path;
+      g_auto (GStrv) argv = NULL;
+      if (g_shell_parse_argv (env, NULL, &argv, NULL))
+        {
+          char *path = g_find_program_in_path (argv[0]);
+          if (path)
+            {
+              g_free (argv[0]);
+              argv[0] = path;
+              return g_steal_pointer (&argv);
+            }
+        }
     }
   for (gsize i = 0; i < G_N_ELEMENTS (candidates); i++)
     {
       char *path = g_find_program_in_path (candidates[i]);
       if (path)
-        return path;
+        {
+          char **argv = g_new0 (char *, 2);
+          argv[0] = path;
+          return argv;
+        }
     }
   return NULL;
 }
@@ -841,7 +862,7 @@ action_open_terminal (GSimpleAction *action, GVariant *param, gpointer user_data
 {
   DoryFrame *self = user_data;
   g_autoptr (GFile) dir = selected_single_dir (self);
-  g_autofree char *terminal = find_terminal ();
+  g_auto (GStrv) terminal = find_terminal ();
   g_autoptr (GError) error = NULL;
 
   if (!dir)
@@ -864,7 +885,8 @@ action_open_terminal (GSimpleAction *action, GVariant *param, gpointer user_data
   g_autoptr (GSubprocessLauncher) launcher = g_subprocess_launcher_new (G_SUBPROCESS_FLAGS_NONE);
   g_subprocess_launcher_set_cwd (launcher, path);
   g_subprocess_launcher_unsetenv (launcher, "DESKTOP_STARTUP_ID");
-  g_autoptr (GSubprocess) proc = g_subprocess_launcher_spawn (launcher, &error, terminal, NULL);
+  g_autoptr (GSubprocess) proc = g_subprocess_launcher_spawnv (launcher, (const char * const *) terminal,
+                                                                &error);
   if (!proc)
     dory_show_error (frame_window (self), "Could not open a terminal", error);
 }

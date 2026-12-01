@@ -821,12 +821,13 @@ save_target_queried (GObject *source, GAsyncResult *result, gpointer user_data)
     {
       /* New file: its folder must exist ("sub/name" may name a missing one). */
       g_autoptr (GFile) parent = g_file_get_parent (target);
-      save_set_pending (d, target);
       if (parent == NULL)
         {
           picker_set_busy (d, FALSE);
+          dory_frame_show_message (d->frame, "Cannot save here. Choose a folder.");
           return;
         }
+      save_set_pending (d, target);
       g_file_query_info_async (parent, G_FILE_ATTRIBUTE_STANDARD_TYPE, G_FILE_QUERY_INFO_NONE,
                                G_PRIORITY_DEFAULT, d->cancellable, save_parent_queried,
                                picker_dialog_ref (d));

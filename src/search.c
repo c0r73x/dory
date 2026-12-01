@@ -228,6 +228,21 @@ dispatch_paths (Job *job, GPtrArray *paths)
 }
 
 /* Case-insensitive substring test for the locate fallback. */
+/* @text as a POSIX extended regex matching it literally. */
+static char *
+ere_escape (const char *text)
+{
+  GString *out = g_string_new (NULL);
+
+  for (const char *p = text; *p != '\0'; p++)
+    {
+      if (strchr (".[]{}()\\*+?^$|", *p) != NULL)
+        g_string_append_c (out, '\\');
+      g_string_append_c (out, *p);
+    }
+  return g_string_free (out, FALSE);
+}
+
 static gboolean
 locate_accepts (Job *job, const char *path)
 {
@@ -451,7 +466,8 @@ dory_search_start (DorySearch *self, GFile *root, const char *query, gboolean hi
   if (fd != NULL)
     {
       g_strv_builder_add_many (builder, fd, "-0", "--absolute-path", "--color", "never",
-                               "--no-ignore", "--fixed-strings", NULL);
+                               "--no-ignore", "--fixed-strings",
+                               "--ignore-case", NULL);
       if (hidden)
         g_strv_builder_add (builder, "--hidden");
       if (full_path)
@@ -466,7 +482,10 @@ dory_search_start (DorySearch *self, GFile *root, const char *query, gboolean hi
           g_warning ("Search: neither fd nor locate is installed");
           return G_LIST_MODEL (self->store);
         }
-      g_strv_builder_add_many (builder, locate, "-0", "-i", "--", query, NULL);
+      /* locate reads *, ? and [ as a glob over the whole path; a regex with
+       * everything escaped finds the literal text, like fd --fixed-strings. */
+      g_autofree char *pattern = ere_escape (query);
+      g_strv_builder_add_many (builder, locate, "-0", "-i", "--regex", "--", pattern, NULL);
     }
 
   g_auto (GStrv) argv = g_strv_builder_end (builder);
