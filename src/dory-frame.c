@@ -100,6 +100,7 @@ struct _DoryFrame
   /* Current folder state */
   gboolean dir_writable;
   GCancellable *writable_cancel;
+  GCancellable *location_cancel;  /* dory_frame_set_location type query */
 
   gboolean preview_width_ready;
   guint preview_idle;
@@ -502,14 +503,19 @@ navigate (DoryFrame *self, Place *place, GFile *select)
   show_place (self, place, select);
 }
 
-void
-dory_frame_set_location (DoryFrame *self, GFile *location)
+static void
+on_location_type (GObject *source, GAsyncResult *result, gpointer user_data)
 {
-  g_return_if_fail (DORY_IS_FRAME (self));
-  g_return_if_fail (G_IS_FILE (location));
+  g_autoptr (DoryFrame) self = user_data;
+  GFile *location = G_FILE (source);
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GFileInfo) info = g_file_query_info_finish (location, result, &error);
 
-  GFileType type = g_file_query_file_type (location, G_FILE_QUERY_INFO_NONE, NULL);
+  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    return;
+  g_clear_object (&self->location_cancel);
 
+  GFileType type = info ? g_file_info_get_file_type (info) : G_FILE_TYPE_UNKNOWN;
   if (type != G_FILE_TYPE_DIRECTORY && type != G_FILE_TYPE_UNKNOWN)
     {
       g_autoptr (GFile) parent = g_file_get_parent (location);
@@ -519,7 +525,36 @@ dory_frame_set_location (DoryFrame *self, GFile *location)
           return;
         }
     }
+  /* Folders, and anything unreadable: the listing reports the error. */
   navigate (self, place_new (location), NULL);
+}
+
+void
+dory_frame_set_location (DoryFrame *self, GFile *location)
+{
+  g_return_if_fail (DORY_IS_FRAME (self));
+  g_return_if_fail (G_IS_FILE (location));
+
+  /* Asynchronous: a stat on a hung network mount must not freeze the UI. */
+  if (self->location_cancel)
+    g_cancellable_cancel (self->location_cancel);
+  g_clear_object (&self->location_cancel);
+  self->location_cancel = g_cancellable_new ();
+  g_file_query_info_async (location, G_FILE_ATTRIBUTE_STANDARD_TYPE, G_FILE_QUERY_INFO_NONE,
+                           G_PRIORITY_DEFAULT, self->location_cancel,
+                           on_location_type, g_object_ref (self));
+}
+
+void
+dory_frame_set_folder (DoryFrame *self, GFile *dir)
+{
+  g_return_if_fail (DORY_IS_FRAME (self));
+  g_return_if_fail (G_IS_FILE (dir));
+
+  if (self->location_cancel)
+    g_cancellable_cancel (self->location_cancel);
+  g_clear_object (&self->location_cancel);
+  navigate (self, place_new (dir), NULL);
 }
 
 GFile *
@@ -1698,6 +1733,9 @@ dory_frame_dispose (GObject *object)
   if (self->writable_cancel)
     g_cancellable_cancel (self->writable_cancel);
   g_clear_object (&self->writable_cancel);
+  if (self->location_cancel)
+    g_cancellable_cancel (self->location_cancel);
+  g_clear_object (&self->location_cancel);
   if (self->clipboard_handler)
     {
       g_signal_handler_disconnect (self->clipboard, self->clipboard_handler);

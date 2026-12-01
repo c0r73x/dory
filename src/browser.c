@@ -336,7 +336,7 @@ cell_setup_common (DoryBrowser *self, GtkListItem *item, GtkWidget *root, Cell *
 }
 
 /* DnD source callback (defined below). */
-static GList *drag_files (GtkWidget *widget, double x, double y, gpointer user_data);
+static GList *drag_files (GtkWidget *widget, double x, double y, gboolean *is_dir, gpointer user_data);
 
 static void
 name_cell_setup (GtkSignalListItemFactory *factory, GObject *object, gpointer user_data)
@@ -1873,7 +1873,7 @@ on_filter_key (GtkEventControllerKey *controller, guint keyval, guint keycode,
 /* ------------------------------------------------------------------ */
 
 static GList *
-drag_files (GtkWidget *widget, double x, double y, gpointer user_data)
+drag_files (GtkWidget *widget, double x, double y, gboolean *is_dir, gpointer user_data)
 {
   DoryBrowser *self = user_data;
   GtkListItem *item = widget_get_list_item (widget);
@@ -1885,6 +1885,9 @@ drag_files (GtkWidget *widget, double x, double y, gpointer user_data)
     gtk_selection_model_select_item (self->selection, pos, TRUE);
   if (self->kind == DORY_BROWSER_TRASH)
     return NULL; /* restore is the way out of the trash */
+
+  g_autoptr (GFileInfo) info = info_at (self, pos);
+  *is_dir = info != NULL && dory_info_is_dir (info);
   return dory_browser_get_selection (self);
 }
 

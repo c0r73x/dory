@@ -400,6 +400,7 @@ typedef struct
   gboolean selected;     /* initial selection done */
   gboolean busy;         /* an operation is running */
   gboolean finished;     /* done() was called */
+  gboolean closed;       /* window closed while busy; result still due */
   GCancellable *cancellable;
 
   DoryFileFunc done;
@@ -478,16 +479,23 @@ io_error_message (const GError *error, const char *name)
   return g_strdup (error->message);
 }
 
-/* The dialog when it still waits for the result of its operation, NULL
- * when it was closed meanwhile (or the operation was cancelled). */
+/* The dialog when it still waits for the result of its operation.  NULL
+ * when there is nothing left to show: the operation was cancelled, or the
+ * window was closed while it ran (then done() gets @created, the real
+ * outcome). */
 static NameDialog *
-name_dialog_from_result (GtkWindow *window, const GError *error)
+name_dialog_from_result (GtkWindow *window, GFile *created, const GError *error)
 {
   NameDialog *self = name_dialog_get (window);
 
   if (self == NULL || self->finished
       || g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
     return NULL;
+  if (self->closed)
+    {
+      name_dialog_finish (self, created);
+      return NULL;
+    }
   name_dialog_set_busy (self, FALSE);
   return self;
 }
@@ -498,7 +506,7 @@ rename_done_cb (GObject *source, GAsyncResult *result, gpointer user_data)
   GtkWindow *window = user_data;
   g_autoptr (GError) error = NULL;
   g_autoptr (GFile) renamed = g_file_set_display_name_finish (G_FILE (source), result, &error);
-  NameDialog *self = name_dialog_from_result (window, error);
+  NameDialog *self = name_dialog_from_result (window, renamed, error);
 
   if (self != NULL)
     {
@@ -524,7 +532,7 @@ make_directory_done_cb (GObject *source, GAsyncResult *result, gpointer user_dat
   GtkWindow *window = user_data;
   g_autoptr (GError) error = NULL;
   gboolean ok = g_file_make_directory_finish (G_FILE (source), result, &error);
-  NameDialog *self = name_dialog_from_result (window, error);
+  NameDialog *self = name_dialog_from_result (window, ok ? G_FILE (source) : NULL, error);
 
   if (self != NULL)
     {
@@ -622,6 +630,13 @@ on_name_dialog_destroy (GtkWidget *window, gpointer user_data)
 {
   NameDialog *self = user_data;
 
+  /* A rename or mkdir may already have happened; let its callback report
+   * the outcome instead of claiming nothing changed. */
+  if (self->busy)
+    {
+      self->closed = TRUE;
+      return;
+    }
   g_cancellable_cancel (self->cancellable);
   name_dialog_finish (self, NULL);
 }
@@ -749,18 +764,62 @@ name_dialog_new (GtkWindow *parent, NameDialogMode mode, const char *title,
   return self;
 }
 
-void
-dory_rename_dialog (GtkWindow *parent, GFile *file, DoryFileFunc done, gpointer user_data)
+/* Opening a name dialog needs file I/O (the current name, a free "New
+ * Folder" name); it runs off the main thread so a hung mount cannot freeze
+ * the window, and the dialog appears when it is done. */
+typedef struct
 {
-  g_return_if_fail (G_IS_FILE (file));
+  GtkWindow *parent;
+  GFile *file;
+  DoryFileFunc done;
+  gpointer user_data;
+} OpenRequest;
 
-  g_autoptr (GFileInfo) info = g_file_query_info (file,
-                                                  G_FILE_ATTRIBUTE_STANDARD_TYPE ","
-                                                  G_FILE_ATTRIBUTE_STANDARD_EDIT_NAME ","
-                                                  G_FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME,
-                                                  G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
+static OpenRequest *
+open_request_new (GtkWindow *parent, GFile *file, DoryFileFunc done, gpointer user_data)
+{
+  OpenRequest *req = g_new0 (OpenRequest, 1);
+
+  req->parent = parent ? g_object_ref (parent) : NULL;
+  req->file = g_object_ref (file);
+  req->done = done;
+  req->user_data = user_data;
+  return req;
+}
+
+static void
+open_request_free (OpenRequest *req)
+{
+  g_clear_object (&req->parent);
+  g_clear_object (&req->file);
+  g_free (req);
+}
+
+/* FALSE (and done(NULL)) when the parent window went away meanwhile. */
+static gboolean
+open_request_still_wanted (OpenRequest *req)
+{
+  if (req->parent == NULL || gtk_widget_get_realized (GTK_WIDGET (req->parent)))
+    return TRUE;
+  if (req->done != NULL)
+    req->done (NULL, req->user_data);
+  return FALSE;
+}
+
+static void
+on_rename_info (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  OpenRequest *req = user_data;
+  GFile *file = req->file;
+  g_autoptr (GFileInfo) info = g_file_query_info_finish (G_FILE (source), result, NULL);
   g_autofree char *name = NULL;
   gboolean is_dir = FALSE;
+
+  if (!open_request_still_wanted (req))
+    {
+      open_request_free (req);
+      return;
+    }
 
   if (info != NULL)
     {
@@ -772,24 +831,40 @@ dory_rename_dialog (GtkWindow *parent, GFile *file, DoryFileFunc done, gpointer 
     name = file_display_name (file);
 
   g_autofree char *heading = g_strdup_printf (is_dir ? "Rename the folder “%s”" : "Rename “%s”", name);
-  NameDialog *self = name_dialog_new (parent, NAME_DIALOG_RENAME, is_dir ? "Rename Folder" : "Rename File",
+  NameDialog *self = name_dialog_new (req->parent, NAME_DIALOG_RENAME,
+                                      is_dir ? "Rename Folder" : "Rename File",
                                       heading, "_Rename", name);
 
   self->file = g_object_ref (file);
   self->original = g_steal_pointer (&name);
   self->select_end = name_select_end (self->original, is_dir);
-  self->done = done;
-  self->user_data = user_data;
+  self->done = req->done;
+  self->user_data = req->user_data;
   name_dialog_update (self);
   gtk_window_present (self->window);
+  open_request_free (req);
 }
 
 void
-dory_new_folder_dialog (GtkWindow *parent, GFile *dir, DoryFileFunc done, gpointer user_data)
+dory_rename_dialog (GtkWindow *parent, GFile *file, DoryFileFunc done, gpointer user_data)
 {
-  g_return_if_fail (G_IS_FILE (dir));
+  g_return_if_fail (G_IS_FILE (file));
 
-  g_autofree char *name = g_strdup ("New Folder");
+  g_file_query_info_async (file,
+                           G_FILE_ATTRIBUTE_STANDARD_TYPE ","
+                           G_FILE_ATTRIBUTE_STANDARD_EDIT_NAME ","
+                           G_FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME,
+                           G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, G_PRIORITY_DEFAULT, NULL,
+                           on_rename_info, open_request_new (parent, file, done, user_data));
+}
+
+/* "New Folder", or "New Folder (n)" when that exists. */
+static void
+free_folder_name_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
+{
+  GFile *dir = task_data;
+  char *name = g_strdup ("New Folder");
+
   for (guint i = 2; i < 10000; i++)
     {
       g_autoptr (GFile) child = g_file_get_child (dir, name);
@@ -799,15 +874,42 @@ dory_new_folder_dialog (GtkWindow *parent, GFile *dir, DoryFileFunc done, gpoint
       g_free (name);
       name = g_strdup_printf ("New Folder (%u)", i);
     }
+  g_task_return_pointer (task, name, g_free);
+}
 
-  NameDialog *self = name_dialog_new (parent, NAME_DIALOG_NEW_FOLDER, "New Folder",
+static void
+on_free_folder_name (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  OpenRequest *req = user_data;
+  g_autofree char *name = g_task_propagate_pointer (G_TASK (result), NULL);
+
+  if (!open_request_still_wanted (req))
+    {
+      open_request_free (req);
+      return;
+    }
+
+  NameDialog *self = name_dialog_new (req->parent, NAME_DIALOG_NEW_FOLDER, "New Folder",
                                       "Folder name", "C_reate", name);
 
-  self->file = g_object_ref (dir);
-  self->done = done;
-  self->user_data = user_data;
+  self->file = g_object_ref (req->file);
+  self->done = req->done;
+  self->user_data = req->user_data;
   name_dialog_update (self);
   gtk_window_present (self->window);
+  open_request_free (req);
+}
+
+void
+dory_new_folder_dialog (GtkWindow *parent, GFile *dir, DoryFileFunc done, gpointer user_data)
+{
+  g_return_if_fail (G_IS_FILE (dir));
+
+  g_autoptr (GTask) task = g_task_new (NULL, NULL, on_free_folder_name,
+                                       open_request_new (parent, dir, done, user_data));
+  g_task_set_source_tag (task, dory_new_folder_dialog);
+  g_task_set_task_data (task, g_object_ref (dir), g_object_unref);
+  g_task_run_in_thread (task, free_folder_name_thread);
 }
 
 /* ------------------------------------------------------------------ */

@@ -786,7 +786,7 @@ accept_open_files (PickerDialog *d, GFile *activated)
   if (uris->len > 0)
     picker_finish_success (d, uris, dory_frame_get_location (d->frame));
   else if (first_dir != NULL && activated == NULL)
-    dory_frame_set_location (d->frame, first_dir);
+    dory_frame_set_folder (d->frame, first_dir);
   else
     dory_frame_show_message (d->frame, "These files are not on a local disk and cannot be opened");
 
@@ -956,7 +956,7 @@ save_target_queried (GObject *source, GAsyncResult *result, gpointer user_data)
     {
       picker_set_busy (d, FALSE);
       gtk_editable_set_text (GTK_EDITABLE (d->name_entry), "");
-      dory_frame_set_location (d->frame, target);
+      dory_frame_set_folder (d->frame, target);
       return;
     }
 
@@ -1503,7 +1503,7 @@ start_folder_queried (GObject *source, GAsyncResult *result, gpointer user_data)
       return;
     }
 
-  dory_frame_set_location (d->frame, folder);
+  dory_frame_set_folder (d->frame, folder);
   if (d->opts.current_file != NULL)
     {
       g_autoptr (GFile) parent = g_file_get_parent (d->opts.current_file);
@@ -1522,7 +1522,7 @@ start_folder_try_next (PickerDialog *d)
   if (d->start_candidates == NULL)
     {
       g_autoptr (GFile) home = g_file_new_for_path (g_get_home_dir ());
-      dory_frame_set_location (d->frame, home);
+      dory_frame_set_folder (d->frame, home);
       picker_update_accept (d);
       return;
     }

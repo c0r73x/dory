@@ -344,12 +344,18 @@ paste_finish_idle (gpointer user_data)
 }
 
 static void
-on_read_text (GObject *source, GAsyncResult *result, gpointer user_data)
+parse_text_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
+{
+  g_task_return_pointer (task, parse_text_paths (task_data),
+                         (GDestroyNotify) dory_file_list_free);
+}
+
+static void
+on_text_parsed (GObject *source, GAsyncResult *result, gpointer user_data)
 {
   PasteData *data = user_data;
-  g_autofree char *text = gdk_clipboard_read_text_finish (GDK_CLIPBOARD (source), result, NULL);
 
-  data->files = text ? parse_text_paths (text) : NULL;
+  data->files = g_task_propagate_pointer (G_TASK (result), NULL);
   if (!data->files)
     {
       paste_finish (data, NULL);
@@ -357,6 +363,26 @@ on_read_text (GObject *source, GAsyncResult *result, gpointer user_data)
     }
   data->cut = FALSE;
   paste_run (data);
+}
+
+static void
+on_read_text (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  PasteData *data = user_data;
+  char *text = gdk_clipboard_read_text_finish (GDK_CLIPBOARD (source), result, NULL);
+
+  if (!text)
+    {
+      paste_finish (data, NULL);
+      return;
+    }
+
+  /* The existence checks stat every line; keep them off the main thread so
+   * a hung network mount cannot freeze the window. */
+  g_autoptr (GTask) task = g_task_new (NULL, NULL, on_text_parsed, data);
+  g_task_set_source_tag (task, on_read_text);
+  g_task_set_task_data (task, text, g_free);
+  g_task_run_in_thread (task, parse_text_thread);
 }
 
 static void
@@ -493,17 +519,15 @@ on_drag_prepare (GtkDragSource *source, double x, double y, gpointer user_data)
 {
   DragSourceData *data = user_data;
   GtkWidget *widget = gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (source));
-  GList *files = data->func (widget, x, y, data->user_data);
+  gboolean is_dir = FALSE;
+  GList *files = data->func (widget, x, y, &is_dir, data->user_data);
   g_autoptr (GtkIconPaintable) icon = NULL;
   GdkFileList *list;
   GdkContentProvider *provider;
-  gboolean is_dir;
 
   if (!files)
     return NULL;
 
-  is_dir = g_file_query_file_type (files->data, G_FILE_QUERY_INFO_NONE, NULL)
-           == G_FILE_TYPE_DIRECTORY;
   icon = gtk_icon_theme_lookup_icon (gtk_icon_theme_get_for_display (gtk_widget_get_display (widget)),
                                      is_dir ? "folder" : "text-x-generic", NULL,
                                      DRAG_ICON_SIZE, gtk_widget_get_scale_factor (widget),

@@ -34,7 +34,10 @@ gboolean dory_clipboard_is_cut (GFile *file);
 
 /* Return the files to drag (transfer full GList of GFile*), or NULL to
  * refuse the drag.  @x/@y: where the drag started in @widget coordinates. */
-typedef GList *(*DoryDndFilesFunc) (GtkWidget *widget, double x, double y, gpointer user_data);
+/* Files to drag from @widget at (@x, @y); sets *@is_dir when the grabbed
+ * item is a folder (picks the drag icon without file I/O). */
+typedef GList *(*DoryDndFilesFunc) (GtkWidget *widget, double x, double y,
+                                    gboolean *is_dir, gpointer user_data);
 /* Return the folder to drop into at @x/@y (transfer full), or NULL to refuse. */
 typedef GFile *(*DoryDndDestFunc)  (GtkWidget *widget, double x, double y, gpointer user_data);
 

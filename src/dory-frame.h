@@ -36,6 +36,8 @@ DoryFrameMode dory_frame_get_mode (DoryFrame *self);
 /* Navigate (adds to history).  Non-directories open their parent and select
  * the file. */
 void   dory_frame_set_location (DoryFrame *self, GFile *location);
+/* Navigate to @dir, known to be a folder.  Synchronous: no file I/O. */
+void   dory_frame_set_folder   (DoryFrame *self, GFile *dir);
 /* Current folder; NULL while showing search results or trash.  Transfer none. */
 GFile *dory_frame_get_location (DoryFrame *self);
 /* The folder new files would go to: the current folder, or for search the
