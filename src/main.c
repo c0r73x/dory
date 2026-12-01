@@ -25,6 +25,18 @@ main (int argc, char **argv)
         return 0;
       }
 
+  if (portal)
+    {
+      /* A portal backend must not call portals itself: GTK would ask
+       * xdg-desktop-portal for settings while the frontend waits for us
+       * (xdg-desktop-portal-gtk does the same). */
+      const char *debug = g_getenv ("GDK_DEBUG");
+      g_autofree char *value = debug && *debug ? g_strconcat (debug, ",no-portals", NULL)
+                                               : g_strdup ("no-portals");
+      g_setenv ("GDK_DEBUG", value, TRUE);
+      g_setenv ("GTK_USE_PORTAL", "0", TRUE);
+    }
+
   g_set_prgname ("dory");
   g_set_application_name ("Dory");
 
