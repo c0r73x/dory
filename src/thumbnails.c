@@ -296,12 +296,66 @@ png_get_thumb_text (const guint8 *data, gsize len, char **uri, char **mtime)
   return TRUE;
 }
 
+/* Microseconds of time::modified, or -1 when @info lacks them. */
+static int
+info_mtime_usec (GFileInfo *info)
+{
+  if (!g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_TIME_MODIFIED_USEC))
+    return -1;
+  return (int) g_file_info_get_attribute_uint32 (info,
+                                                 G_FILE_ATTRIBUTE_TIME_MODIFIED_USEC);
+}
+
+/* Thumb::MTime is whole seconds, or seconds with a fraction (tumbler 4.20
+ * writes "1796147338.712704").  The fraction is compared only when the
+ * file's microseconds are known (@usec >= 0). */
 static gboolean
-thumb_is_valid (GBytes *bytes, const char *uri, guint64 mtime)
+thumb_mtime_matches (const char *text, guint64 mtime, int usec)
+{
+  g_autofree char *copy = g_strstrip (g_strdup (text));
+  char *dot = strchr (copy, '.');
+  guint64 value;
+
+  if (dot != NULL)
+    *dot = '\0';
+  if (!g_ascii_string_to_unsigned (copy, 10, 0, G_MAXUINT64, &value, NULL)
+      || value != mtime)
+    return FALSE;
+  if (dot == NULL || usec < 0)
+    return TRUE;
+
+  /* Up to six fraction digits, padded: ".7127" is 712700 us. */
+  const char *frac = dot + 1;
+  guint64 t_usec = 0;
+  int digits = 0;
+
+  for (; frac[digits] != '\0'; digits++)
+    {
+      if (!g_ascii_isdigit (frac[digits]))
+        return FALSE;
+      if (digits < 6)
+        t_usec = t_usec * 10 + (guint64) (frac[digits] - '0');
+    }
+  if (digits == 0)
+    return FALSE;
+  for (int i = digits; i < 6; i++)
+    t_usec *= 10;
+  /* Fewer than six digits means the writer rounded; compare at its precision. */
+  if (digits < 6)
+    {
+      guint64 scale = 1;
+      for (int i = digits; i < 6; i++)
+        scale *= 10;
+      return t_usec / scale == (guint64) usec / scale;
+    }
+  return t_usec == (guint64) usec;
+}
+
+static gboolean
+thumb_is_valid (GBytes *bytes, const char *uri, guint64 mtime, int usec)
 {
   g_autofree char *t_uri = NULL;
   g_autofree char *t_mtime = NULL;
-  guint64 value;
   gsize len;
   const guint8 *data = g_bytes_get_data (bytes, &len);
 
@@ -311,10 +365,7 @@ thumb_is_valid (GBytes *bytes, const char *uri, guint64 mtime)
     return FALSE;
   if (strcmp (t_uri, uri) != 0)
     return FALSE;
-  if (!g_ascii_string_to_unsigned (g_strstrip (t_mtime), 10, 0, G_MAXUINT64,
-                                   &value, NULL))
-    return FALSE;
-  return value == mtime;
+  return thumb_mtime_matches (t_mtime, mtime, usec);
 }
 
 static GdkTexture *
@@ -376,7 +427,7 @@ decode_thumbnail (GBytes *bytes, int max_pixels, GCancellable *cancellable)
 }
 
 static GBytes *
-read_valid_thumb (const char *path, const char *uri, guint64 mtime)
+read_valid_thumb (const char *path, const char *uri, guint64 mtime, int usec)
 {
   char *contents = NULL;
   gsize len = 0;
@@ -385,7 +436,7 @@ read_valid_thumb (const char *path, const char *uri, guint64 mtime)
   if (!g_file_get_contents (path, &contents, &len, NULL))
     return NULL;
   bytes = g_bytes_new_take (contents, len);
-  if (!thumb_is_valid (bytes, uri, mtime))
+  if (!thumb_is_valid (bytes, uri, mtime, usec))
     return NULL;
   return g_steal_pointer (&bytes);
 }
@@ -393,7 +444,7 @@ read_valid_thumb (const char *path, const char *uri, guint64 mtime)
 /* A fail entry lives in $cache/thumbnails/fail/<application>/<md5>.png. */
 static gboolean
 has_fail_entry (const char *root, const char *name, const char *uri,
-                guint64 mtime)
+                guint64 mtime, int usec)
 {
   g_autofree char *fail_dir = g_build_filename (root, "fail", NULL);
   g_autoptr(GDir) dir = g_dir_open (fail_dir, 0, NULL);
@@ -404,7 +455,7 @@ has_fail_entry (const char *root, const char *name, const char *uri,
   while ((app = g_dir_read_name (dir)) != NULL)
     {
       g_autofree char *path = g_build_filename (fail_dir, app, name, NULL);
-      g_autoptr(GBytes) bytes = read_valid_thumb (path, uri, mtime);
+      g_autoptr(GBytes) bytes = read_valid_thumb (path, uri, mtime, usec);
 
       if (bytes != NULL)
         return TRUE;
@@ -419,6 +470,7 @@ typedef struct
   char *root;
   int flavor;
   guint64 mtime;
+  int mtime_usec;        /* -1 when unknown */
   gboolean have_mtime;
   char *content_type;
   gboolean check_fail;
@@ -432,6 +484,7 @@ typedef struct
   gboolean is_dir;
   gboolean have_mtime;
   guint64 mtime;
+  int mtime_usec;        /* -1 when unknown */
   char *content_type;
 } LoadResult;
 
@@ -472,6 +525,7 @@ load_thread (GTask        *task,
 
   r->have_mtime = d->have_mtime;
   r->mtime = d->mtime;
+  r->mtime_usec = d->mtime_usec;
   r->content_type = g_strdup (d->content_type);
 
   if (!r->have_mtime || r->content_type == NULL)
@@ -481,7 +535,8 @@ load_thread (GTask        *task,
       info = g_file_query_info (d->file,
                                 G_FILE_ATTRIBUTE_STANDARD_TYPE ","
                                 G_FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE ","
-                                G_FILE_ATTRIBUTE_TIME_MODIFIED,
+                                G_FILE_ATTRIBUTE_TIME_MODIFIED ","
+                                G_FILE_ATTRIBUTE_TIME_MODIFIED_USEC,
                                 G_FILE_QUERY_INFO_NONE, cancellable, NULL);
       if (info == NULL)
         goto out;
@@ -499,6 +554,7 @@ load_thread (GTask        *task,
         {
           r->mtime = g_file_info_get_attribute_uint64 (
             info, G_FILE_ATTRIBUTE_TIME_MODIFIED);
+          r->mtime_usec = info_mtime_usec (info);
           r->have_mtime = TRUE;
         }
     }
@@ -527,7 +583,7 @@ load_thread (GTask        *task,
         goto out;
 
       path = g_build_filename (d->root, flavor_names[f], name, NULL);
-      bytes = read_valid_thumb (path, d->uri, r->mtime);
+      bytes = read_valid_thumb (path, d->uri, r->mtime, r->mtime_usec);
       if (bytes == NULL)
         continue;
       texture = decode_thumbnail (bytes,
@@ -541,7 +597,8 @@ load_thread (GTask        *task,
     }
 
   if (!r->exact && d->check_fail)
-    r->failed = has_fail_entry (d->root, name, d->uri, r->mtime);
+    r->failed = has_fail_entry (d->root, name, d->uri, r->mtime,
+                                r->mtime_usec);
 
 out:
   g_task_return_pointer (task, r, load_result_free);
@@ -573,6 +630,7 @@ struct _Pending
   int tumbler_flavor;   /* flavour asked from tumbler */
   gboolean have_mtime;
   guint64 mtime;
+  int mtime_usec;              /* -1 when unknown */
   char *content_type;
   GCancellable *cancellable;   /* internal, cancelled when nobody waits */
   GPtrArray *waiters;
@@ -663,6 +721,7 @@ pending_new (const char *key, const char *uri, GFile *file, int flavor)
   Pending *p = g_new0 (Pending, 1);
 
   p->ref_count = 1;
+  p->mtime_usec = -1;
   p->key = g_strdup (key);
   p->uri = g_strdup (uri);
   p->file = g_object_ref (file);
@@ -898,7 +957,7 @@ flush_batch_cb (gpointer data)
 
   g_dbus_connection_call (tumbler_bus, TUMBLER_NAME, TUMBLER_PATH,
                           TUMBLER_IFACE, "Queue",
-                          g_variant_new ("(asassu)", &uris, &mimes,
+                          g_variant_new ("(asasssu)", &uris, &mimes,
                                          flavor_names[flavor], "foreground",
                                          0u),
                           G_VARIANT_TYPE ("(u)"), G_DBUS_CALL_FLAGS_NONE, -1,
@@ -1247,6 +1306,7 @@ load_done_cb (GObject *source, GAsyncResult *res, gpointer data)
     {
       p->have_mtime = TRUE;
       p->mtime = r->mtime;
+      p->mtime_usec = r->mtime_usec;
     }
   if (p->content_type == NULL && r->content_type != NULL)
     p->content_type = g_strdup (r->content_type);
@@ -1297,6 +1357,7 @@ start_load (Pending *p, gboolean after_tumbler)
   d->flavor = p->flavor;
   d->have_mtime = p->have_mtime;
   d->mtime = p->mtime;
+  d->mtime_usec = p->mtime_usec;
   d->content_type = g_strdup (p->content_type);
   d->check_fail = !after_tumbler;
 
@@ -1340,6 +1401,7 @@ dory_thumbnail_lookup (GFile             *file,
   gboolean have_mtime = FALSE;
   gboolean skip = FALSE;
   guint64 mtime = 0;
+  int mtime_usec = -1;
   int flavor = flavor_index (size);
   LruEntry *e;
   Pending *p;
@@ -1363,6 +1425,7 @@ dory_thumbnail_lookup (GFile             *file,
           have_mtime = TRUE;
           mtime = g_file_info_get_attribute_uint64 (
             info, G_FILE_ATTRIBUTE_TIME_MODIFIED);
+          mtime_usec = info_mtime_usec (info);
         }
       if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_STANDARD_TYPE)
           && g_file_info_get_file_type (info) == G_FILE_TYPE_DIRECTORY)
@@ -1417,6 +1480,7 @@ dory_thumbnail_lookup (GFile             *file,
   p = pending_new (key, uri, file, flavor);
   p->have_mtime = have_mtime;
   p->mtime = mtime;
+  p->mtime_usec = mtime_usec;
   p->content_type = g_strdup (content_type);
   pending_add_waiter (p, cancellable, callback, user_data);
   g_hash_table_replace (pending_table, p->key, pending_ref (p));

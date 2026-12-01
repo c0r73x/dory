@@ -1,6 +1,7 @@
 /* dory-app.c: the GtkApplication for the file manager and the portal. */
 #include "config.h"
 #include "dory-app.h"
+#include "desktop-settings.h"
 #include "dory-window.h"
 #include "picker.h"
 #include "settings.h"
@@ -117,6 +118,7 @@ dory_app_startup (GApplication *app)
 {
   G_APPLICATION_CLASS (dory_app_parent_class)->startup (app);
 
+  dory_desktop_settings_init ();
   dory_settings_init ();
   load_css ();
 

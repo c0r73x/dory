@@ -11,6 +11,7 @@ dory_sources = [
   'dory-window.c',
   'dory-frame.c',
   'browser.c',
+  'desktop-settings.c',
   'gtk-util.c',
   'sidebar.c',
   'drives.c',
