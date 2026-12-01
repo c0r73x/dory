@@ -401,6 +401,9 @@ text_cell_setup (GtkSignalListItemFactory *factory, GObject *object, gpointer us
   gtk_widget_add_css_class (cell->label, "dim-label");
   if (cell->column == COL_SIZE || cell->column == COL_MODIFIED || cell->column == COL_DELETED)
     gtk_widget_add_css_class (cell->label, "numeric");
+  /* Keep a visible gap after the right-aligned size, whatever the theme's cell padding. */
+  if (cell->column == COL_SIZE)
+    gtk_widget_set_margin_end (cell->label, 16);
   cell_setup_common (self, item, cell->label, cell);
 }
 
@@ -1930,6 +1933,18 @@ add_view_controllers (DoryBrowser *self, GtkWidget *view)
   dory_dnd_add_drop_target (view, drop_dest, drop_done, self);
 }
 
+#define COLUMN_PAD 32 /* cell padding on both sides plus a gap */
+
+static int
+text_width (GtkWidget *widget, const char *text)
+{
+  g_autoptr (PangoLayout) layout = gtk_widget_create_pango_layout (widget, text);
+  int width = 0;
+
+  pango_layout_get_pixel_size (layout, &width, NULL);
+  return width;
+}
+
 static GtkColumnViewColumn *
 add_column (DoryBrowser *self, ColumnId id, gboolean expand, int width)
 {
@@ -2117,13 +2132,20 @@ dory_browser_init (DoryBrowser *self)
   gtk_column_view_set_enable_rubberband (self->column_view, TRUE);
   gtk_column_view_set_reorderable (self->column_view, FALSE);
   gtk_column_view_set_tab_behavior (self->column_view, GTK_LIST_TAB_ITEM);
-  add_column (self, COL_NAME, TRUE, -1);
-  add_column (self, COL_SIZE, FALSE, 90);
-  add_column (self, COL_TYPE, FALSE, 150);
-  add_column (self, COL_MODIFIED, FALSE, 140);
-  add_column (self, COL_LOCATION, FALSE, 220);
-  add_column (self, COL_ORIG_LOCATION, FALSE, 220);
-  add_column (self, COL_DELETED, FALSE, 140);
+  {
+    /* Widths follow the theme font so values never spill into the next column. */
+    int size_w = text_width (GTK_WIDGET (self->column_view), "1023.9 bytes") + COLUMN_PAD;
+    int date_w = text_width (GTK_WIDGET (self->column_view), "0000-00-00 00:00") + COLUMN_PAD;
+    int char_w = text_width (GTK_WIDGET (self->column_view), "0");
+
+    add_column (self, COL_NAME, TRUE, -1);
+    add_column (self, COL_SIZE, FALSE, size_w);
+    add_column (self, COL_TYPE, FALSE, 18 * char_w + COLUMN_PAD);
+    add_column (self, COL_MODIFIED, FALSE, date_w);
+    add_column (self, COL_LOCATION, FALSE, 28 * char_w + COLUMN_PAD);
+    add_column (self, COL_ORIG_LOCATION, FALSE, 28 * char_w + COLUMN_PAD);
+    add_column (self, COL_DELETED, FALSE, date_w);
+  }
   g_signal_connect (self->column_view, "activate", G_CALLBACK (on_column_view_activate), self);
 
   self->grid_view = GTK_GRID_VIEW (gtk_grid_view_new (NULL, NULL));
