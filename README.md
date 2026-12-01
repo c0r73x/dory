@@ -14,6 +14,10 @@ ninja -C build
 ./build/src/dory --portal   # FileChooser portal backend
 ```
 
+One process serves both.  `dory --portal` (started by D-Bus) hands the
+portal to a running file manager, or starts one that stays in the
+background; later `dory` calls open their windows in that process.
+
 ## Use as file picker
 
 Install with prefix `/usr`: `xdg-desktop-portal` only looks for backends in
@@ -39,3 +43,7 @@ and restart `xdg-desktop-portal`.  Every other portal stays as it was.
 GTK ≥ 4.14, GLib ≥ 2.80, rsync, udisks2 (`udisksctl`), util-linux (`lsblk`),
 coreutils, `fd` or `plocate`.  Optional: tumbler (thumbnails), exiv2 (EXIF),
 ffmpeg (`ffprobe`, video details).
+
+## License
+
+MIT, see `LICENSE`.
