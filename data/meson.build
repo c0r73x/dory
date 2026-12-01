@@ -13,3 +13,9 @@ configure_file(
 
 install_data('io.github.c0r73x.Dory.desktop',
   install_dir: datadir / 'applications')
+
+install_data('icons/io.github.c0r73x.Dory.svg',
+  install_dir: datadir / 'icons' / 'hicolor' / 'scalable' / 'apps')
+
+gnome = import('gnome')
+gnome.post_install(gtk_update_icon_cache: true, update_desktop_database: true)

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Dory app icon: a round fish blowing bubbles.  MIT, see LICENSE. -->
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3fb8a8"/>
+      <stop offset="1" stop-color="#1f7f86"/>
+    </linearGradient>
+    <linearGradient id="belly" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#bff0e2"/>
+      <stop offset="1" stop-color="#7fd6c4"/>
+    </linearGradient>
+    <linearGradient id="fin" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ff9b7a"/>
+      <stop offset="1" stop-color="#e8604a"/>
+    </linearGradient>
+    <clipPath id="clip"><ellipse cx="70" cy="64" rx="40" ry="32"/></clipPath>
+  </defs>
+  <!-- tail -->
+  <path d="M40 64 L10 38 Q6 35 6 40 L12 64 L6 88 Q6 93 10 90 Z" fill="url(#fin)"/>
+  <!-- dorsal and pelvic fins -->
+  <path d="M52 34 Q62 14 84 22 Q80 30 78 36 Z" fill="url(#fin)"/>
+  <path d="M60 92 Q66 106 80 104 Q76 98 74 92 Z" fill="url(#fin)"/>
+  <!-- body -->
+  <ellipse cx="70" cy="64" rx="40" ry="32" fill="url(#body)"/>
+  <g clip-path="url(#clip)">
+    <path d="M58 30 Q50 64 58 98" fill="none" stroke="#17656b" stroke-width="5" opacity="0.55"/>
+    <path d="M30 68 Q70 104 112 68 L112 100 L30 100 Z" fill="url(#belly)"/>
+  </g>
+  <!-- side fin -->
+  <path d="M70 66 Q80 62 86 70 Q78 78 70 66 Z" fill="url(#fin)"/>
+  <!-- eye -->
+  <circle cx="90" cy="54" r="10" fill="#ffffff"/>
+  <circle cx="92" cy="55" r="5.5" fill="#1d2430"/>
+  <circle cx="94" cy="52.5" r="2" fill="#ffffff"/>
+  <!-- mouth -->
+  <path d="M104 70 Q100 74 96 72" fill="none" stroke="#17656b" stroke-width="2.5" stroke-linecap="round"/>
+  <!-- bubbles -->
+  <g fill="#9ad9f0" fill-opacity="0.35" stroke="#5fb7d8" stroke-width="2">
+    <circle cx="114" cy="44" r="5"/>
+    <circle cx="118" cy="26" r="7"/>
+    <circle cx="108" cy="10" r="4"/>
+  </g>
+</svg>

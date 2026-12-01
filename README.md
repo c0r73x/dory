@@ -4,6 +4,8 @@
 
 Dory, like Nemo but dumb.
 
+> **Vibecoded with Claude, use at your own risk.**
+
 A small GTK4 file manager that is also an `xdg-desktop-portal` file chooser.
 Plain C, GTK4 and GIO; no libadwaita.  It uses your GTK theme.
 

@@ -118,6 +118,12 @@ dory_app_startup (GApplication *app)
 {
   G_APPLICATION_CLASS (dory_app_parent_class)->startup (app);
 
+  /* Windows without an application (alert dialogs) take their Wayland
+   * app id from the program name; match the desktop file so they get the
+   * Dory icon.  Set here, after option parsing, so --help still says dory. */
+  g_set_prgname (DORY_APP_ID);
+  gtk_window_set_default_icon_name (DORY_APP_ID);
+
   dory_desktop_settings_init ();
   dory_settings_init ();
   load_css ();
