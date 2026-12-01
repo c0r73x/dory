@@ -19,7 +19,13 @@ G_DEFINE_FINAL_TYPE (DoryApp, dory_app, GTK_TYPE_APPLICATION)
 static const char app_css[] =
   "dory-browser .dory-cut { opacity: 0.5; }\n"
   "dory-browser .dory-dimmed { opacity: 0.45; }\n"
-  "dory-browser gridview > child { padding: 6px; border-radius: 6px; }\n"
+  "dory-browser gridview > child { padding: 6px; margin: 3px; border-radius: 6px; }\n"
+  /* GTK marks the items under a rubberband :active while it is dragged
+   * and selects them only on release; themes leave :active unstyled
+   * there, so show them as selected already. */
+  "dory-browser gridview > child:active,\n"
+  "dory-browser columnview > listview > row:active {"
+  " background-color: @theme_selected_bg_color; color: @theme_selected_fg_color; }\n"
   ".dory-statusbar { padding: 4px 8px; }\n"
   /* The pane dividers stay draggable but draw nothing; a theme or
    * ~/.config/gtk-4.0/gtk.css can bring them back (see README). */
@@ -29,6 +35,10 @@ static const char app_css[] =
    * popup, a light background; let the popover's colours through. */
   "popover.entry-completion treeview.view:not(:selected) {"
   " background-color: transparent; color: inherit; }\n"
+  /* GTK's own theme spaces a menu item's shortcut from its label; many
+   * GTK 3-era themes do not, and the two run together. */
+  "popover.menu accelerator:dir(ltr) { margin-left: 16px; }\n"
+  "popover.menu accelerator:dir(rtl) { margin-right: 16px; }\n"
   "dory-pathbar button.dory-current { font-weight: bold; }\n"
   "dory-preview { padding: 12px; }\n"
   "dory-preview .dory-preview-key { opacity: 0.7; }\n";

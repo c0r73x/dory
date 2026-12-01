@@ -9,6 +9,7 @@
 #include "settings.h"
 #include "thumbnails.h"
 #include "util.h"
+#include <math.h>
 
 #define N_ZOOM 5
 static const int list_icon_sizes[N_ZOOM] = { 16, 24, 32, 48, 64 };
@@ -428,6 +429,64 @@ name_holder_allocate (GtkWidget *widget, int width, int height, int baseline)
   gtk_widget_size_allocate (label, &(GtkAllocation) { (width - w) / 2, 0, w, MIN (h, height) }, -1);
 }
 
+/* Draws the label once per line, each clipped to its own band and moved
+ * onto whole pixels.  A wrapping label centres every line by itself, at
+ * fractions of a pixel whenever the line is narrower than the label by
+ * an odd width, and lines start at fractional heights when the font's
+ * line height is fractional: both smear pixel fonts. */
+static void
+name_holder_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
+{
+  GtkWidget *label = gtk_widget_get_first_child (widget);
+  PangoLayout *layout = gtk_label_get_layout (GTK_LABEL (label));
+  graphene_point_t at;
+  int ox = 0, oy = 0;
+
+  if (pango_layout_get_line_count (layout) < 2
+      || !gtk_widget_compute_point (label, widget, &GRAPHENE_POINT_INIT (0, 0), &at))
+    {
+      gtk_widget_snapshot_child (widget, label, snapshot);
+      return;
+    }
+  gtk_label_get_layout_offsets (GTK_LABEL (label), &ox, &oy);
+
+  /* Bands reach past the widget for shadows above and below the text. */
+  const float far = 1000;
+  const float x0 = at.x + (float) ox;
+  const float y0 = at.y + (float) oy;
+  PangoLayoutIter *iter = pango_layout_get_iter (layout);
+  float band_top = -far;
+  gboolean more;
+
+  do
+    {
+      PangoRectangle line;
+      pango_layout_iter_get_line_extents (iter, NULL, &line);
+      float x = x0 + (float) line.x / PANGO_SCALE;
+      float baseline = y0 + (float) pango_layout_iter_get_baseline (iter) / PANGO_SCALE;
+      float band_bottom = far;
+
+      more = pango_layout_iter_next_line (iter);
+      if (more)
+        {
+          PangoRectangle next;
+          pango_layout_iter_get_line_extents (iter, NULL, &next);
+          band_bottom = y0 + (float) next.y / PANGO_SCALE;
+        }
+      gtk_snapshot_push_clip (snapshot, &GRAPHENE_RECT_INIT (-far, band_top, 2 * far,
+                                                             band_bottom - band_top));
+      gtk_snapshot_save (snapshot);
+      gtk_snapshot_translate (snapshot, &GRAPHENE_POINT_INIT (roundf (x) - x,
+                                                              roundf (baseline) - baseline));
+      gtk_widget_snapshot_child (widget, label, snapshot);
+      gtk_snapshot_restore (snapshot);
+      gtk_snapshot_pop (snapshot);
+      band_top = band_bottom;
+    }
+  while (more);
+  pango_layout_iter_free (iter);
+}
+
 /* Its own type, not a GtkBox: themes style boxes (padding), and this one
  * must give the label the whole cell width. */
 #define DORY_TYPE_NAME_HOLDER (dory_name_holder_get_type ())
@@ -454,6 +513,7 @@ static void
 dory_name_holder_class_init (DoryNameHolderClass *klass)
 {
   G_OBJECT_CLASS (klass)->dispose = dory_name_holder_dispose;
+  GTK_WIDGET_CLASS (klass)->snapshot = name_holder_snapshot;
   gtk_widget_class_set_css_name (GTK_WIDGET_CLASS (klass), "dory-name");
 }
 
