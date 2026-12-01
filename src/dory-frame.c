@@ -749,9 +749,11 @@ action_open (GSimpleAction *action, GVariant *param, gpointer user_data)
 
   if (self->mode == DORY_FRAME_PICKER)
     {
-      /* The picker accepts files; several folders cannot be entered. */
-      for (GList *l = files; l; l = l->next)
-        g_signal_emit (self, signals[SIG_FILE_ACTIVATED], 0, l->data);
+      /* The picker accepts files; several folders cannot be entered.  One
+       * emission is enough: the picker reads the whole selection and may
+       * destroy this frame's window while handling it. */
+      if (files)
+        g_signal_emit (self, signals[SIG_FILE_ACTIVATED], 0, files->data);
       goto out;
     }
 

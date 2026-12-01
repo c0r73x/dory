@@ -422,14 +422,36 @@ build_results (PickerOptions *o, GPtrArray *uris)
   return g_variant_builder_end (&builder);
 }
 
-/* GFile* for each SaveFiles name inside @folder. */
+/* "name (n).ext" for the n-th copy of @name ("archive (2).tar.gz"). */
+static char *
+numbered_name (const char *name, guint n)
+{
+  const char *dot = strchr (name + (name[0] == '.' ? 1 : 0), '.');
+
+  if (dot == NULL || dot == name)
+    return g_strdup_printf ("%s (%u)", name, n);
+  return g_strdup_printf ("%.*s (%u)%s", (int) (dot - name), name, n, dot);
+}
+
+/* GFile* for each SaveFiles name inside @folder.  The app may pass the same
+ * name twice; later ones get numbered so no file overwrites another. */
 static GPtrArray *
 save_files_targets (GFile *folder, GStrv names)
 {
   GPtrArray *targets = g_ptr_array_new_with_free_func (g_object_unref);
+  g_autoptr (GHashTable) used = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
 
   for (guint i = 0; names[i] != NULL; i++)
-    g_ptr_array_add (targets, g_file_get_child (folder, names[i]));
+    {
+      char *name = g_strdup (names[i]);
+      for (guint n = 2; g_hash_table_contains (used, name); n++)
+        {
+          g_free (name);
+          name = numbered_name (names[i], n);
+        }
+      g_ptr_array_add (targets, g_file_get_child (folder, name));
+      g_hash_table_add (used, name);
+    }
   return targets;
 }
 
@@ -788,7 +810,14 @@ save_target_queried (GObject *source, GAsyncResult *result, gpointer user_data)
   if (d->finished)
     return;
 
-  if (info == NULL && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
+  /* A dangling symlink reads as missing, but writing to it would create
+   * its target somewhere else: ask as for an existing file. */
+  gboolean dangling = info == NULL
+                      && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND)
+                      && g_file_query_file_type (target, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
+                                                 NULL) == G_FILE_TYPE_SYMBOLIC_LINK;
+
+  if (info == NULL && !dangling && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
     {
       /* New file: its folder must exist ("sub/name" may name a missing one). */
       g_autoptr (GFile) parent = g_file_get_parent (target);
@@ -804,14 +833,14 @@ save_target_queried (GObject *source, GAsyncResult *result, gpointer user_data)
       return;
     }
 
-  if (info == NULL)
+  if (info == NULL && !dangling)
     {
       picker_set_busy (d, FALSE);
       dory_show_error (d->window, "Cannot save the file", error);
       return;
     }
 
-  if (g_file_info_get_file_type (info) == G_FILE_TYPE_DIRECTORY)
+  if (info && g_file_info_get_file_type (info) == G_FILE_TYPE_DIRECTORY)
     {
       picker_set_busy (d, FALSE);
       gtk_editable_set_text (GTK_EDITABLE (d->name_entry), "");
@@ -829,9 +858,10 @@ save_target_queried (GObject *source, GAsyncResult *result, gpointer user_data)
 
   g_autofree char *where = d->pending_folder != NULL
                            ? dory_file_get_display_path (d->pending_folder) : g_strdup ("/");
+  g_autofree char *base = info ? g_strdup (g_file_info_get_display_name (info))
+                               : g_file_get_basename (target);
   g_autofree char *message =
-    g_strdup_printf ("A file named “%s” already exists. Do you want to replace it?",
-                     g_file_info_get_display_name (info));
+    g_strdup_printf ("A file named “%s” already exists. Do you want to replace it?", base);
   g_autofree char *detail =
     g_strdup_printf ("The file already exists in “%s”. Replacing it will overwrite its contents.",
                      where);
@@ -872,9 +902,20 @@ save_files_check_thread (GTask *task, gpointer source, gpointer task_data,
 
   for (guint i = 0; i < targets->len; i++)
     {
+      GFile *target = g_ptr_array_index (targets, i);
+
       if (g_task_return_error_if_cancelled (task))
         return;
-      if (g_file_query_exists (g_ptr_array_index (targets, i), cancellable))
+      GFileType type = g_file_query_file_type (target, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
+                                               cancellable);
+      if (type == G_FILE_TYPE_DIRECTORY)
+        {
+          g_autofree char *base = g_file_get_basename (target);
+          g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_IS_DIRECTORY,
+                                   "“%s” is a folder here. Choose another folder.", base);
+          return;
+        }
+      if (type != G_FILE_TYPE_UNKNOWN)
         existing++;
     }
   g_task_return_int (task, existing);
