@@ -75,6 +75,7 @@ dory_git_state_letter (DoryGitState state)
 {
   switch (state)
     {
+    case DORY_GIT_TRACKED:   return "";   /* only ever an emblem */
     case DORY_GIT_UNTRACKED: return "U";
     case DORY_GIT_ADDED:     return "A";
     case DORY_GIT_RENAMED:   return "R";
@@ -90,6 +91,7 @@ dory_git_state_describe (DoryGitState state)
 {
   switch (state)
     {
+    case DORY_GIT_TRACKED:   return "Unchanged";
     case DORY_GIT_UNTRACKED: return "Untracked";
     case DORY_GIT_ADDED:     return "Added";
     case DORY_GIT_RENAMED:   return "Renamed";
@@ -202,6 +204,34 @@ add_path (DoryGitStatus *status, const char *prefix, const char *path, DoryGitSt
     {
       /* An untracked folder above this one. */
       status->all_untracked = TRUE;
+    }
+}
+
+/* Entries of the folder in HEAD: `git ls-tree -z --name-only` output,
+ * paths relative to the top.  Marks those with no other state tracked;
+ * not counted as changed. */
+static void
+add_tracked (DoryGitStatus *status, const char *prefix, const char *data, gsize size)
+{
+  size_t plen = strlen (prefix);
+  const char *end = data + size;
+
+  for (const char *p = data; p < end;)
+    {
+      const char *nul = memchr (p, '\0', (size_t) (end - p));
+      if (nul == NULL)
+        break;
+      if (strncmp (p, prefix, plen) == 0 && p[plen] != '\0')
+        {
+          const char *rest = p + plen;
+          const char *slash = strchr (rest, '/');
+          g_autofree char *name = slash ? g_strndup (rest, (gsize) (slash - rest)) : g_strdup (rest);
+
+          if (!g_hash_table_contains (status->states, name))
+            g_hash_table_insert (status->states, g_steal_pointer (&name),
+                                 GINT_TO_POINTER (DORY_GIT_TRACKED));
+        }
+      p = nul + 1;
     }
 }
 
@@ -331,6 +361,24 @@ status_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *c
   status->git_dir = g_strdup (lines[2]);
   const char *data = g_bytes_get_data (out, &len);
   parse_status (status, prefix, data ? data : "", data ? len : 0);
+
+  /* What is committed directly in the folder (one level, so cheap in big
+   * trees).  Fails without commits; then nothing is tracked yet. */
+  const char *const tree_argv[] = {
+    git, "--literal-pathspecs", "ls-tree", "-z", "--name-only", "--full-name", "HEAD",
+    "--", *prefix ? prefix : ".", NULL
+  };
+  g_autoptr (GBytes) tree = NULL;
+  if (run_git (top, tree_argv, cancellable, &tree, NULL))
+    {
+      data = g_bytes_get_data (tree, &len);
+      add_tracked (status, prefix, data ? data : "", data ? len : 0);
+    }
+  if (g_task_return_error_if_cancelled (task))
+    {
+      dory_git_status_free (status);
+      return;
+    }
   g_task_return_pointer (task, status, (GDestroyNotify) dory_git_status_free);
 }
 

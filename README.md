@@ -72,7 +72,8 @@ the icon theme has emblems for them (RabbitVCS's `emblem-rabbitvcs-*`,
 derivatives) Dory shows those instead of text.
 
 - **Git status**: `M` modified, `A` added, `R` renamed, `U` untracked,
-  `!` conflict (as emblems, renamed looks like modified).  A folder shows
+  `!` conflict (as emblems, renamed looks like modified; committed and
+  unchanged files get a check mark, which has no text form).  A folder shows
   the strongest state of what is inside it.  The status bar shows the
   branch, the number of changed files and how far ahead (↑) or behind (↓)
   the upstream it is.  Needs `git`.
@@ -121,7 +122,7 @@ dory-browser columnview label { text-shadow: 0 1px 2px black; }
 /* The status bar at the bottom: */
 .dory-statusbar { padding: 4px 8px; }
 
-/* Badges: .dory-badge, plus .dory-git-modified, .dory-git-added,
+/* Badges: .dory-badge, plus .dory-git-tracked, .dory-git-modified, .dory-git-added,
  * .dory-git-renamed, .dory-git-untracked, .dory-git-conflict,
  * .dory-badge-repo, .dory-badge-mount and .dory-badge-tmpfs; emblems
  * carry .dory-badge-icon instead of .dory-badge: */
