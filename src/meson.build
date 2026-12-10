@@ -13,6 +13,7 @@ dory_sources = [
   'browser.c',
   'deps.c',
   'desktop-settings.c',
+  'git-status.c',
   'gtk-util.c',
   'sidebar.c',
   'drives.c',

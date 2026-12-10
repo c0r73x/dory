@@ -28,6 +28,15 @@ typedef enum
   DORY_VIEW_GRID,
 } DoryViewMode;
 
+/* Small labels shown after a name (list) or on the icon (grid). */
+typedef enum
+{
+  DORY_BADGE_GIT_STATUS,   /* "M", "U", ...: the entry's git state */
+  DORY_BADGE_GIT_REPOS,    /* a folder that is a git repository */
+  DORY_BADGE_MOUNTS,       /* a folder something is mounted on, with its type */
+  DORY_N_BADGES
+} DoryBadge;
+
 #define DORY_TYPE_BROWSER (dory_browser_get_type ())
 G_DECLARE_FINAL_TYPE (DoryBrowser, dory_browser, DORY, BROWSER, GtkWidget)
 
@@ -64,6 +73,10 @@ void dory_browser_zoom_reset (DoryBrowser *self);
 
 void     dory_browser_set_show_hidden (DoryBrowser *self, gboolean show);
 gboolean dory_browser_get_show_hidden (DoryBrowser *self);
+
+/* Which badges show; saved in the settings. */
+void     dory_browser_set_show_badge (DoryBrowser *self, DoryBadge badge, gboolean show);
+gboolean dory_browser_get_show_badge (DoryBrowser *self, DoryBadge badge);
 
 /* Additional filter (picker file type filter).  Directories always pass.
  * NULL removes it. */

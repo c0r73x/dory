@@ -25,6 +25,9 @@ G_BEGIN_DECLS
 #define DORY_SETTING_PREVIEW_VISIBLE "preview-visible" /* bool,   default FALSE  */
 #define DORY_SETTING_PREVIEW_WIDTH   "preview-width"   /* int,    default 280  */
 #define DORY_SETTING_SINGLE_INSTANCE "single-instance" /* bool,   default TRUE: `dory` reuses the running process */
+#define DORY_SETTING_SHOW_GIT_STATUS "show-git-status"   /* bool, default TRUE: git state of each entry */
+#define DORY_SETTING_SHOW_GIT_REPOS  "show-git-repos"    /* bool, default TRUE: mark folders that are git repositories */
+#define DORY_SETTING_SHOW_MOUNTS     "show-mount-points" /* bool, default TRUE: mark folders something is mounted on */
 
 /* Load the file (missing file = defaults).  Safe to call more than once. */
 void dory_settings_init (void);

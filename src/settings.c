@@ -33,6 +33,9 @@ static const SettingSpec specs[] = {
   { DORY_SETTING_SIDEBAR_VISIBLE, TYPE_BOOL,   "true" },
   { DORY_SETTING_PREVIEW_WIDTH,   TYPE_INT,    "280",  120, 2000 },
   { DORY_SETTING_SINGLE_INSTANCE, TYPE_BOOL,  "true" },
+  { DORY_SETTING_SHOW_GIT_STATUS, TYPE_BOOL,   "true" },
+  { DORY_SETTING_SHOW_GIT_REPOS,  TYPE_BOOL,   "true" },
+  { DORY_SETTING_SHOW_MOUNTS,     TYPE_BOOL,   "true" },
 };
 
 static GKeyFile *keyfile;

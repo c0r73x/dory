@@ -27,6 +27,16 @@ static const char app_css[] =
   "dory-browser columnview > listview > row:active {"
   " background-color: @theme_selected_bg_color; color: @theme_selected_fg_color; }\n"
   ".dory-statusbar { padding: 4px 8px; }\n"
+  /* Badges: git state, git repository, mount point (see README). */
+  ".dory-badge { padding: 0 4px; border-radius: 4px; font-weight: bold;"
+  " color: #ffffff; background-color: #5e5c64; }\n"
+  ".dory-badge.dory-git-untracked { background-color: #77767b; }\n"
+  ".dory-badge.dory-git-added { background-color: #2e9a4c; }\n"
+  ".dory-badge.dory-git-renamed { background-color: #3584e4; }\n"
+  ".dory-badge.dory-git-modified { background-color: #c07000; }\n"
+  ".dory-badge.dory-git-conflict { background-color: #e01b24; }\n"
+  ".dory-badge.dory-badge-repo { background-color: #d2482a; }\n"
+  ".dory-badge.dory-badge-tmpfs { background-color: #9141ac; }\n"
   /* The pane dividers stay draggable but draw nothing; a theme or
    * ~/.config/gtk-4.0/gtk.css can bring them back (see README). */
   "paned.dory-sidebar-paned > separator,\n"

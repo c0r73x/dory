@@ -1,0 +1,508 @@
+/* git-status.c: git status of a folder's entries, and the git repositories
+ * among its subfolders.  See git-status.h. */
+
+#include "config.h"
+
+#include "git-status.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <gio/gunixmounts.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct _DoryGitStatus
+{
+  GHashTable *states;        /* entry name -> GINT_TO_POINTER (DoryGitState) */
+  gboolean all_untracked;    /* the folder is inside an untracked one */
+  char *branch;
+  int ahead, behind;
+  guint n_changed;
+  char *git_dir;
+};
+
+void
+dory_git_status_free (DoryGitStatus *status)
+{
+  if (status == NULL)
+    return;
+  g_hash_table_unref (status->states);
+  g_free (status->branch);
+  g_free (status->git_dir);
+  g_free (status);
+}
+
+DoryGitState
+dory_git_status_lookup (DoryGitStatus *status, const char *name)
+{
+  g_return_val_if_fail (status != NULL, DORY_GIT_NONE);
+
+  if (status->all_untracked)
+    return DORY_GIT_UNTRACKED;
+  return GPOINTER_TO_INT (g_hash_table_lookup (status->states, name));
+}
+
+const char *
+dory_git_status_get_branch (DoryGitStatus *status)
+{
+  return status->branch;
+}
+
+void
+dory_git_status_get_ahead_behind (DoryGitStatus *status, int *ahead, int *behind)
+{
+  *ahead = status->ahead;
+  *behind = status->behind;
+}
+
+guint
+dory_git_status_get_n_changed (DoryGitStatus *status)
+{
+  return status->n_changed;
+}
+
+const char *
+dory_git_status_get_git_dir (DoryGitStatus *status)
+{
+  return status->git_dir;
+}
+
+const char *
+dory_git_state_letter (DoryGitState state)
+{
+  switch (state)
+    {
+    case DORY_GIT_UNTRACKED: return "U";
+    case DORY_GIT_ADDED:     return "A";
+    case DORY_GIT_RENAMED:   return "R";
+    case DORY_GIT_MODIFIED:  return "M";
+    case DORY_GIT_CONFLICT:  return "!";
+    case DORY_GIT_NONE:
+    default:                 return "";
+    }
+}
+
+const char *
+dory_git_state_describe (DoryGitState state)
+{
+  switch (state)
+    {
+    case DORY_GIT_UNTRACKED: return "Untracked";
+    case DORY_GIT_ADDED:     return "Added";
+    case DORY_GIT_RENAMED:   return "Renamed";
+    case DORY_GIT_MODIFIED:  return "Modified";
+    case DORY_GIT_CONFLICT:  return "Conflict";
+    case DORY_GIT_NONE:
+    default:                 return "";
+    }
+}
+
+/* ---- running git ------------------------------------------------------- */
+
+/* Runs git in @cwd; its standard output on success.  FALSE without an error
+ * when git ran and failed (not a work tree, say). */
+static gboolean
+run_git (const char         *cwd,
+         const char * const *argv,
+         GCancellable       *cancellable,
+         GBytes            **output,
+         GError            **error)
+{
+  g_autoptr (GSubprocessLauncher) launcher =
+    g_subprocess_launcher_new (G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+  g_autoptr (GError) local_error = NULL;
+
+  /* Git must find the repository from @cwd alone. */
+  g_subprocess_launcher_unsetenv (launcher, "GIT_DIR");
+  g_subprocess_launcher_unsetenv (launcher, "GIT_WORK_TREE");
+  g_subprocess_launcher_unsetenv (launcher, "GIT_INDEX_FILE");
+  g_subprocess_launcher_unsetenv (launcher, "GIT_OBJECT_DIRECTORY");
+  g_subprocess_launcher_unsetenv (launcher, "GIT_COMMON_DIR");
+  g_subprocess_launcher_set_cwd (launcher, cwd);
+
+  g_autoptr (GSubprocess) proc = g_subprocess_launcher_spawnv (launcher, argv, &local_error);
+  if (proc == NULL)
+    return FALSE;   /* git cannot run: treated as no repository */
+  if (!g_subprocess_communicate (proc, NULL, cancellable, output, NULL, &local_error))
+    {
+      g_subprocess_force_exit (proc);
+      if (g_error_matches (local_error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_propagate_error (error, g_steal_pointer (&local_error));
+      return FALSE;
+    }
+  if (!g_subprocess_get_successful (proc))
+    {
+      g_clear_pointer (output, g_bytes_unref);
+      return FALSE;
+    }
+  return TRUE;
+}
+
+/* ---- status ------------------------------------------------------------ */
+
+static DoryGitState
+state_from_xy (char x, char y)
+{
+  if (y != '.')
+    return DORY_GIT_MODIFIED;
+  if (x == 'A')
+    return DORY_GIT_ADDED;
+  if (x == 'R' || x == 'C')
+    return DORY_GIT_RENAMED;
+  return DORY_GIT_MODIFIED;
+}
+
+/* The text after the @n-th space of @record, or NULL. */
+static const char *
+after_fields (const char *record, int n)
+{
+  const char *p = record;
+
+  for (int i = 0; i < n; i++)
+    {
+      p = strchr (p, ' ');
+      if (p == NULL)
+        return NULL;
+      p++;
+    }
+  return p;
+}
+
+/* @path is relative to the top of the work tree, @prefix is the folder's
+ * own path there ("" or "sub/dir/"). */
+static void
+add_path (DoryGitStatus *status, const char *prefix, const char *path, DoryGitState state)
+{
+  size_t plen = strlen (prefix);
+
+  status->n_changed++;
+  if (strncmp (path, prefix, plen) == 0)
+    {
+      const char *rest = path + plen;
+      const char *slash = strchr (rest, '/');
+
+      if (*rest == '\0')
+        {
+          /* The folder itself: an untracked folder is listed as "dir/". */
+          if (state == DORY_GIT_UNTRACKED)
+            status->all_untracked = TRUE;
+          return;
+        }
+
+      g_autofree char *name = slash ? g_strndup (rest, (gsize) (slash - rest)) : g_strdup (rest);
+      DoryGitState old = GPOINTER_TO_INT (g_hash_table_lookup (status->states, name));
+      if (state > old)
+        g_hash_table_insert (status->states, g_steal_pointer (&name), GINT_TO_POINTER (state));
+    }
+  else if (state == DORY_GIT_UNTRACKED && g_str_has_suffix (path, "/")
+           && g_str_has_prefix (prefix, path))
+    {
+      /* An untracked folder above this one. */
+      status->all_untracked = TRUE;
+    }
+}
+
+static void
+parse_status (DoryGitStatus *status, const char *prefix, const char *data, gsize size)
+{
+  const char *end = data + size;
+  const char *head = NULL, *oid = NULL;
+
+  for (const char *rec = data; rec < end;)
+    {
+      const char *nul = memchr (rec, '\0', (size_t) (end - rec));
+      if (nul == NULL)
+        break;   /* -z ends every record with NUL; a cut-off one is ignored */
+      const char *next = nul + 1;
+      const char *path = NULL;
+      DoryGitState state = DORY_GIT_NONE;
+
+      if (g_str_has_prefix (rec, "# branch.head "))
+        head = rec + strlen ("# branch.head ");
+      else if (g_str_has_prefix (rec, "# branch.oid "))
+        oid = rec + strlen ("# branch.oid ");
+      else if (g_str_has_prefix (rec, "# branch.ab "))
+        {
+          int a = 0, b = 0;
+          if (sscanf (rec + strlen ("# branch.ab "), "+%d -%d", &a, &b) == 2)
+            {
+              status->ahead = a;
+              status->behind = b;
+            }
+        }
+      else if (rec[0] == '1' && nul - rec > 4)
+        {
+          path = after_fields (rec, 8);
+          state = state_from_xy (rec[2], rec[3]);
+        }
+      else if (rec[0] == '2' && nul - rec > 4)
+        {
+          path = after_fields (rec, 9);
+          state = state_from_xy (rec[2], rec[3]);
+          /* The original path follows as a record of its own. */
+          const char *orig_end = memchr (next, '\0', (size_t) (end - next));
+          next = orig_end ? orig_end + 1 : end;
+        }
+      else if (rec[0] == 'u')
+        {
+          path = after_fields (rec, 10);
+          state = DORY_GIT_CONFLICT;
+        }
+      else if (rec[0] == '?' && rec[1] == ' ')
+        {
+          path = rec + 2;
+          state = DORY_GIT_UNTRACKED;
+        }
+
+      if (path != NULL && *path != '\0')
+        add_path (status, prefix, path, state);
+      rec = next;
+    }
+
+  if (head == NULL)
+    status->branch = g_strdup ("");
+  else if (strcmp (head, "(detached)") == 0 && oid != NULL && strlen (oid) >= 7)
+    status->branch = g_strdup_printf ("detached at %.7s", oid);
+  else
+    status->branch = g_strdup (head);
+}
+
+static void
+status_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
+{
+  const char *dir = task_data;
+  g_autofree char *git = g_find_program_in_path ("git");
+  g_autoptr (GBytes) where = NULL;
+  g_autoptr (GBytes) out = NULL;
+  GError *error = NULL;
+
+  if (git == NULL)
+    {
+      g_task_return_pointer (task, NULL, NULL);
+      return;
+    }
+
+  const char *const rev_parse[] = {
+    git, "rev-parse", "--show-toplevel", "--show-prefix", "--absolute-git-dir", NULL
+  };
+  if (!run_git (dir, rev_parse, cancellable, &where, &error))
+    {
+      if (error)
+        g_task_return_error (task, error);
+      else
+        g_task_return_pointer (task, NULL, NULL);
+      return;
+    }
+
+  /* Three lines: top, prefix (maybe empty), git dir.  A path with a
+   * newline in it does not fit that, and gets no status. */
+  gsize len;
+  const char *text = g_bytes_get_data (where, &len);
+  g_autofree char *copy = g_strndup (text, len);
+  g_auto (GStrv) lines = g_strsplit (copy, "\n", -1);
+  if (g_strv_length (lines) != 4 || *lines[0] == '\0' || *lines[2] == '\0' || *lines[3] != '\0')
+    {
+      g_task_return_pointer (task, NULL, NULL);
+      return;
+    }
+  const char *top = lines[0];
+  const char *prefix = lines[1];
+
+  /* From the top, so the paths in the output are relative to it however
+   * git is configured; --literal-pathspecs: a name like "*" is a name. */
+  const char *const status_argv[] = {
+    git, "--no-optional-locks", "--literal-pathspecs", "status", "--porcelain=v2", "-z",
+    "--branch", "--untracked-files=normal", "--", *prefix ? prefix : ".", NULL
+  };
+  if (!run_git (top, status_argv, cancellable, &out, &error))
+    {
+      if (error)
+        g_task_return_error (task, error);
+      else
+        g_task_return_pointer (task, NULL, NULL);
+      return;
+    }
+
+  DoryGitStatus *status = g_new0 (DoryGitStatus, 1);
+  status->states = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  status->git_dir = g_strdup (lines[2]);
+  const char *data = g_bytes_get_data (out, &len);
+  parse_status (status, prefix, data ? data : "", data ? len : 0);
+  g_task_return_pointer (task, status, (GDestroyNotify) dory_git_status_free);
+}
+
+void
+dory_git_status_async (GFile               *dir,
+                       GCancellable        *cancellable,
+                       GAsyncReadyCallback  callback,
+                       gpointer             user_data)
+{
+  g_autoptr (GTask) task = g_task_new (NULL, cancellable, callback, user_data);
+  char *path = g_file_get_path (dir);
+
+  g_task_set_source_tag (task, dory_git_status_async);
+  if (path == NULL)
+    {
+      g_task_return_pointer (task, NULL, NULL);
+      return;
+    }
+  g_task_set_task_data (task, path, g_free);
+  g_task_run_in_thread (task, status_thread);
+}
+
+DoryGitStatus *
+dory_git_status_finish (GAsyncResult *result, GError **error)
+{
+  return g_task_propagate_pointer (G_TASK (result), error);
+}
+
+/* ---- repositories in a folder ------------------------------------------ */
+
+/* Up to @size - 1 bytes of a small regular file, NUL-terminated; never
+ * blocks on a FIFO or device. */
+static gboolean
+read_small (const char *path, char *buf, size_t size)
+{
+  int fd = open (path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+  struct stat st;
+  ssize_t n = -1;
+
+  if (fd < 0)
+    return FALSE;
+  if (fstat (fd, &st) == 0 && S_ISREG (st.st_mode))
+    {
+      do
+        n = read (fd, buf, size - 1);
+      while (n < 0 && errno == EINTR);
+    }
+  close (fd);
+  if (n < 0)
+    return FALSE;
+  buf[n] = '\0';
+  g_strchomp (buf);
+  return TRUE;
+}
+
+/* The branch checked out in the work tree at @top whose .git is @dotgit. */
+static char *
+read_branch (const char *top, const char *dotgit, const struct stat *st)
+{
+  g_autofree char *head_path = NULL;
+  char buf[512];
+
+  if (S_ISDIR (st->st_mode))
+    head_path = g_build_filename (dotgit, "HEAD", NULL);
+  else if (S_ISREG (st->st_mode))
+    {
+      /* A linked work tree or a submodule: "gitdir: <path>". */
+      if (!read_small (dotgit, buf, sizeof buf) || !g_str_has_prefix (buf, "gitdir: "))
+        return g_strdup ("");
+      const char *gitdir = buf + strlen ("gitdir: ");
+      head_path = g_path_is_absolute (gitdir) ? g_build_filename (gitdir, "HEAD", NULL)
+                                              : g_build_filename (top, gitdir, "HEAD", NULL);
+    }
+  else
+    return g_strdup ("");
+
+  if (!read_small (head_path, buf, sizeof buf))
+    return g_strdup ("");
+  if (g_str_has_prefix (buf, "ref: refs/heads/"))
+    return g_strdup (buf + strlen ("ref: refs/heads/"));
+  if (g_str_has_prefix (buf, "ref: "))
+    return g_strdup (buf + strlen ("ref: "));
+  if (strlen (buf) >= 7)
+    return g_strdup_printf ("detached at %.7s", buf);
+  return g_strdup ("");
+}
+
+/* Mount points that mount something when they are entered. */
+static GHashTable *
+automount_points (void)
+{
+  GHashTable *set = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  GList *mounts = g_unix_mounts_get (NULL);
+
+  for (GList *l = mounts; l != NULL; l = l->next)
+    if (g_strcmp0 (g_unix_mount_get_fs_type (l->data), "autofs") == 0)
+      g_hash_table_add (set, g_strdup (g_unix_mount_get_mount_path (l->data)));
+  g_list_free_full (mounts, (GDestroyNotify) g_unix_mount_free);
+  return set;
+}
+
+static void
+repos_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
+{
+  const char *dir = task_data;
+  DIR *d = opendir (dir);
+
+  if (d == NULL)
+    {
+      int saved = errno;
+      g_task_return_new_error (task, G_IO_ERROR, g_io_error_from_errno (saved),
+                               "%s", g_strerror (saved));
+      return;
+    }
+
+  g_autoptr (GHashTable) automounts = automount_points ();
+  GHashTable *repos = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+  struct dirent *entry;
+
+  while ((entry = readdir (d)) != NULL)
+    {
+      const char *name = entry->d_name;
+
+      if (g_cancellable_is_cancelled (cancellable))
+        break;
+      if (strcmp (name, ".") == 0 || strcmp (name, "..") == 0)
+        continue;
+      /* Only folders can hold a .git; unknown types are looked at. */
+      if (entry->d_type != DT_DIR && entry->d_type != DT_LNK && entry->d_type != DT_UNKNOWN)
+        continue;
+
+      g_autofree char *child = g_build_filename (dir, name, NULL);
+      if (g_hash_table_contains (automounts, child))
+        continue;   /* looking inside would mount it */
+      g_autofree char *dotgit = g_build_filename (child, ".git", NULL);
+      struct stat st;
+      if (stat (dotgit, &st) != 0)
+        continue;
+      g_hash_table_insert (repos, g_strdup (name), read_branch (child, dotgit, &st));
+    }
+  closedir (d);
+
+  if (g_task_return_error_if_cancelled (task))
+    {
+      g_hash_table_unref (repos);
+      return;
+    }
+  g_task_return_pointer (task, repos, (GDestroyNotify) g_hash_table_unref);
+}
+
+void
+dory_git_find_repos_async (GFile               *dir,
+                           GCancellable        *cancellable,
+                           GAsyncReadyCallback  callback,
+                           gpointer             user_data)
+{
+  g_autoptr (GTask) task = g_task_new (NULL, cancellable, callback, user_data);
+  char *path = g_file_get_path (dir);
+
+  g_task_set_source_tag (task, dory_git_find_repos_async);
+  if (path == NULL)
+    {
+      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                               "Not a local folder");
+      return;
+    }
+  g_task_set_task_data (task, path, g_free);
+  g_task_run_in_thread (task, repos_thread);
+}
+
+GHashTable *
+dory_git_find_repos_finish (GAsyncResult *result, GError **error)
+{
+  return g_task_propagate_pointer (G_TASK (result), error);
+}

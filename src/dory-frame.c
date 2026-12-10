@@ -1264,6 +1264,29 @@ action_show_hidden (GSimpleAction *action, GVariant *value, gpointer user_data)
   dory_browser_set_show_hidden (self->browser, show);
 }
 
+static const struct
+{
+  const char *action;
+  DoryBadge badge;
+} badge_actions[] = {
+  { "git-status",   DORY_BADGE_GIT_STATUS },
+  { "git-repos",    DORY_BADGE_GIT_REPOS },
+  { "mount-points", DORY_BADGE_MOUNTS },
+};
+
+static void
+action_show_badge (GSimpleAction *action, GVariant *value, gpointer user_data)
+{
+  DoryFrame *self = user_data;
+  const char *name = g_action_get_name (G_ACTION (action));
+
+  g_simple_action_set_state (action, value);
+  for (gsize i = 0; i < G_N_ELEMENTS (badge_actions); i++)
+    if (strcmp (name, badge_actions[i].action) == 0)
+      dory_browser_set_show_badge (self->browser, badge_actions[i].badge,
+                                   g_variant_get_boolean (value));
+}
+
 static void
 action_view_mode (GSimpleAction *action, GVariant *value, gpointer user_data)
 {
@@ -1427,6 +1450,9 @@ static const GActionEntry action_entries[] = {
   { .name = "select-all", .activate = action_select_all },
   { .name = "properties-toggle", .activate = action_properties_toggle },
   { .name = "show-hidden", .state = "false", .change_state = action_show_hidden },
+  { .name = "git-status", .state = "false", .change_state = action_show_badge },
+  { .name = "git-repos", .state = "false", .change_state = action_show_badge },
+  { .name = "mount-points", .state = "false", .change_state = action_show_badge },
   { .name = "bookmark", .activate = action_bookmark },
   { .name = "reload", .activate = action_reload },
   { .name = "back", .activate = action_back },
@@ -1642,6 +1668,7 @@ build_main_menu (DoryFrame *self)
   g_autoptr (GMenu) sort_cols = g_menu_new ();
   g_autoptr (GMenu) sort_order = g_menu_new ();
   g_autoptr (GMenu) s3 = g_menu_new ();
+  g_autoptr (GMenu) badges = g_menu_new ();
 
   if (self->mode == DORY_FRAME_MANAGER)
     {
@@ -1656,6 +1683,10 @@ build_main_menu (DoryFrame *self)
   menu_append (s2, "Show Hidden Files", "frame.show-hidden");
   menu_append (s2, "Show Sidebar", "frame.sidebar");
   menu_append (s2, "Show Preview", "frame.preview");
+  menu_append (badges, "Git Status", "frame.git-status");
+  menu_append (badges, "Git Repositories", "frame.git-repos");
+  menu_append (badges, "Mount Points", "frame.mount-points");
+  g_menu_append_submenu (s2, "Badges", G_MENU_MODEL (badges));
   g_menu_append_section (menu, NULL, G_MENU_MODEL (s2));
 
   menu_append (sort_cols, "Name", "frame.sort-by::name");
@@ -1854,6 +1885,13 @@ dory_frame_init (DoryFrame *self)
   a = g_action_map_lookup_action (G_ACTION_MAP (self->actions), "show-hidden");
   g_simple_action_set_state (G_SIMPLE_ACTION (a),
                              g_variant_new_boolean (dory_browser_get_show_hidden (self->browser)));
+  for (gsize i = 0; i < G_N_ELEMENTS (badge_actions); i++)
+    {
+      a = g_action_map_lookup_action (G_ACTION_MAP (self->actions), badge_actions[i].action);
+      g_simple_action_set_state (G_SIMPLE_ACTION (a),
+                                 g_variant_new_boolean (dory_browser_get_show_badge (self->browser,
+                                                                                     badge_actions[i].badge)));
+    }
   a = g_action_map_lookup_action (G_ACTION_MAP (self->actions), "view-mode");
   g_simple_action_set_state (G_SIMPLE_ACTION (a),
                              g_variant_new_string (dory_browser_get_view_mode (self->browser) == DORY_VIEW_GRID

@@ -63,6 +63,21 @@ and restart `xdg-desktop-portal`.  Every other portal stays as it was.
 Dory remembers the sidebar, preview pane, view, zoom and pane widths in
 `~/.config/dory/dory.ini`.
 
+## Badges
+
+Small labels after a name in the list view, on the icon in the grid
+view.  Each kind can be turned off under Badges in the main menu.
+
+- **Git status**: `M` modified, `A` added, `R` renamed, `U` untracked,
+  `!` conflict.  A folder shows the strongest state of what is inside it.
+  The status bar shows the branch, the number of changed files and how
+  far ahead (↑) or behind (↓) the upstream it is.  Needs `git`.
+- **Git repositories**: `git` on folders that hold a repository; the
+  tooltip names the branch.
+- **Mount points**: the file system type on folders something is mounted
+  on (`ext4`, `nfs4`, `sshfs`).  `tmpfs` and `ramfs`, whose contents are
+  gone after a restart, have their own colour.
+
 ## Preview scripts
 
 Executables in `~/.config/dory/preview.d/` run for every local file shown
@@ -100,6 +115,11 @@ dory-browser columnview label { text-shadow: 0 1px 2px black; }
 
 /* The status bar at the bottom: */
 .dory-statusbar { padding: 4px 8px; }
+
+/* Badges: .dory-badge, plus .dory-git-modified, .dory-git-added,
+ * .dory-git-renamed, .dory-git-untracked, .dory-git-conflict,
+ * .dory-badge-repo, .dory-badge-mount and .dory-badge-tmpfs: */
+.dory-badge.dory-badge-tmpfs { background-color: crimson; }
 ```
 
 Other node names: `dory-sidebar`, `dory-pathbar`, `dory-preview`,
@@ -109,7 +129,7 @@ Other node names: `dory-sidebar`, `dory-pathbar`, `dory-preview`,
 
 GTK ≥ 4.14, GLib ≥ 2.80, rsync, udisks2 (`udisksctl`), util-linux (`lsblk`),
 coreutils, `fd` or `plocate`.  Optional: tumbler (thumbnails), exiv2 (EXIF),
-ffmpeg (`ffprobe`, video details), GStreamer and its plugins (audio and
+ffmpeg (`ffprobe`, video details), git (git status badges), GStreamer and its plugins (audio and
 video playback, built when found), a terminal (`$TERMINAL`).  On startup
 Dory prints to stderr which of these are missing and what stops working.
 

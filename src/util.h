@@ -42,6 +42,11 @@ gboolean dory_info_is_dir (GFileInfo *info);
  * (needs the main loop for that). */
 gboolean dory_path_is_network_mount (const char *path);
 
+/* File system type ("ext4", "tmpfs", "fuse.sshfs") of what is mounted at
+ * @path, or NULL when nothing is.  Transfer none: use it at once, the
+ * table is reread after mounts change. */
+const char *dory_path_get_mount_type (const char *path);
+
 /* GList of GFile* helpers. */
 GList *dory_file_list_copy (GList *files);   /* deep copy, refs each GFile */
 void   dory_file_list_free (GList *files);   /* g_list_free_full (files, g_object_unref) */

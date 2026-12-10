@@ -87,6 +87,8 @@ dory_deps_check (GDBusConnection *session_bus)
     g_ptr_array_add (lines, g_strdup ("exiv2: no photo details (EXIF) in the preview"));
   if (!have ("ffprobe"))
     g_ptr_array_add (lines, g_strdup ("ffprobe: no audio and video details in the preview"));
+  if (!have ("git"))
+    g_ptr_array_add (lines, g_strdup ("git: no git status badges"));
 
   g_auto (GStrv) terminal = dory_find_terminal ();
   if (terminal == NULL)

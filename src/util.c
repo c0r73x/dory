@@ -155,9 +155,9 @@ dory_find_terminal (void)
   return NULL;
 }
 
-/* ---- network mounts ---------------------------------------------------- */
+/* ---- mounts ------------------------------------------------------------ */
 
-static GHashTable *network_mounts;   /* mount path -> NULL; NULL = stale */
+static GHashTable *mount_types;   /* mount path -> fs type; NULL = stale */
 
 static gboolean
 fs_type_is_network (const char *type)
@@ -176,32 +176,43 @@ fs_type_is_network (const char *type)
 }
 
 static void
-network_mounts_changed (GUnixMountMonitor *monitor, gpointer data)
+mounts_changed (GUnixMountMonitor *monitor, gpointer data)
 {
-  g_clear_pointer (&network_mounts, g_hash_table_unref);
+  g_clear_pointer (&mount_types, g_hash_table_unref);
+}
+
+const char *
+dory_path_get_mount_type (const char *path)
+{
+  static GUnixMountMonitor *monitor;
+
+  if (path == NULL)
+    return NULL;
+  if (monitor == NULL)
+    {
+      monitor = g_unix_mount_monitor_get ();
+      g_signal_connect (monitor, "mounts-changed", G_CALLBACK (mounts_changed), NULL);
+    }
+  if (mount_types == NULL)
+    {
+      GList *mounts = g_unix_mounts_get (NULL);
+
+      /* In mount order, so of two mounts on one path the later one, the
+       * one that is seen, stays. */
+      mount_types = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+      for (GList *l = mounts; l != NULL; l = l->next)
+        {
+          const char *type = g_unix_mount_get_fs_type (l->data);
+          g_hash_table_insert (mount_types, g_strdup (g_unix_mount_get_mount_path (l->data)),
+                               g_strdup (type ? type : ""));
+        }
+      g_list_free_full (mounts, (GDestroyNotify) g_unix_mount_free);
+    }
+  return g_hash_table_lookup (mount_types, path);
 }
 
 gboolean
 dory_path_is_network_mount (const char *path)
 {
-  static GUnixMountMonitor *monitor;
-
-  if (path == NULL)
-    return FALSE;
-  if (monitor == NULL)
-    {
-      monitor = g_unix_mount_monitor_get ();
-      g_signal_connect (monitor, "mounts-changed", G_CALLBACK (network_mounts_changed), NULL);
-    }
-  if (network_mounts == NULL)
-    {
-      GList *mounts = g_unix_mounts_get (NULL);
-
-      network_mounts = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
-      for (GList *l = mounts; l != NULL; l = l->next)
-        if (fs_type_is_network (g_unix_mount_get_fs_type (l->data)))
-          g_hash_table_add (network_mounts, g_strdup (g_unix_mount_get_mount_path (l->data)));
-      g_list_free_full (mounts, (GDestroyNotify) g_unix_mount_free);
-    }
-  return g_hash_table_contains (network_mounts, path);
+  return fs_type_is_network (dory_path_get_mount_type (path));
 }

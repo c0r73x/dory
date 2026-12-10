@@ -5,11 +5,14 @@
 #include "browser.h"
 
 #include "clipboard.h"
+#include "git-status.h"
 #include "gtk-util.h"
 #include "settings.h"
 #include "thumbnails.h"
 #include "util.h"
+#include <gio/gunixmounts.h>
 #include <math.h>
+#include <string.h>
 
 #define N_ZOOM 5
 static const int list_icon_sizes[N_ZOOM] = { 16, 24, 32, 48, 64 };
@@ -89,6 +92,21 @@ struct _DoryBrowser
   GHashTable *changed_files;
   guint changed_timeout;
   GCancellable *changed_cancel;
+
+  /* Badges: git state and repositories of the folder shown (badge_dir),
+   * looked up again a moment after it changes. */
+  gboolean show_badge[DORY_N_BADGES];
+  GFile *badge_dir;
+  DoryGitStatus *git_status;
+  GHashTable *git_repos;        /* name -> branch */
+  GCancellable *badge_cancel;
+  guint badge_timeout;
+  GFileMonitor *git_monitor;    /* the repository's index and HEAD */
+  char *git_monitor_dir;
+  GUnixMountMonitor *mount_monitor;
+  gulong mounts_handler;
+  guint mounts_idle;
+  GtkWidget *git_label;         /* in the status bar */
   GListModel *source;           /* dir_list or the items given to set_items */
   GtkFilterListModel *filter_model;
   GtkCustomFilter *hidden_filter;
@@ -148,6 +166,7 @@ typedef struct
   gboolean grid;
   int icon_size;
   GCancellable *thumb_cancel;
+  GtkWidget *badges[DORY_N_BADGES];   /* name cells only */
 } Cell;
 
 static void
@@ -198,6 +217,134 @@ cell_update_classes (Cell *cell, GtkWidget *widget, GFileInfo *info)
     gtk_widget_add_css_class (widget, "dory-dimmed");
   else
     gtk_widget_remove_css_class (widget, "dory-dimmed");
+}
+
+/* @text NULL hides the badge. */
+static void
+set_badge (GtkWidget *badge, const char *text, const char *kind_class,
+           const char *state_class, const char *tooltip)
+{
+  if (text == NULL || *text == '\0')
+    {
+      gtk_widget_set_visible (badge, FALSE);
+      return;
+    }
+  const char *classes[] = { "dory-badge", kind_class, state_class, NULL };
+  gtk_label_set_text (GTK_LABEL (badge), text);
+  gtk_widget_set_css_classes (badge, classes);
+  gtk_widget_set_tooltip_text (badge, tooltip);
+  gtk_widget_set_visible (badge, TRUE);
+}
+
+static const char *
+git_state_class (DoryGitState state)
+{
+  switch (state)
+    {
+    case DORY_GIT_UNTRACKED: return "dory-git-untracked";
+    case DORY_GIT_ADDED:     return "dory-git-added";
+    case DORY_GIT_RENAMED:   return "dory-git-renamed";
+    case DORY_GIT_MODIFIED:  return "dory-git-modified";
+    case DORY_GIT_CONFLICT:  return "dory-git-conflict";
+    case DORY_GIT_NONE:
+    default:                 return NULL;
+    }
+}
+
+static void
+cell_update_badges (Cell *cell, GFileInfo *info)
+{
+  DoryBrowser *self = cell->browser;
+  const char *name = g_file_info_get_name (info);
+  gboolean is_dir = dory_info_is_dir (info);
+  /* Git results are for the entries of the folder shown. */
+  gboolean here = self->kind == DORY_BROWSER_DIRECTORY && name != NULL;
+
+  if (cell->badges[DORY_BADGE_GIT_STATUS] == NULL)
+    return;
+
+  /* Git state */
+  DoryGitState state = DORY_GIT_NONE;
+  if (here && self->show_badge[DORY_BADGE_GIT_STATUS] && self->git_status)
+    state = dory_git_status_lookup (self->git_status, name);
+  set_badge (cell->badges[DORY_BADGE_GIT_STATUS], dory_git_state_letter (state),
+             "dory-badge-git", git_state_class (state), dory_git_state_describe (state));
+
+  /* Repository */
+  const char *branch = NULL;
+  if (here && is_dir && self->show_badge[DORY_BADGE_GIT_REPOS] && self->git_repos)
+    branch = g_hash_table_lookup (self->git_repos, name);
+  if (branch != NULL)
+    {
+      g_autofree char *tip = *branch ? g_strdup_printf ("Git repository, on %s", branch)
+                                     : g_strdup ("Git repository");
+      set_badge (cell->badges[DORY_BADGE_GIT_REPOS], "git", "dory-badge-repo", NULL, tip);
+    }
+  else
+    set_badge (cell->badges[DORY_BADGE_GIT_REPOS], NULL, NULL, NULL, NULL);
+
+  /* Mount point */
+  const char *type = NULL;
+  if (is_dir && self->show_badge[DORY_BADGE_MOUNTS])
+    {
+      GFile *file = dory_info_get_file (info);
+      g_autofree char *path = file ? g_file_get_path (file) : NULL;
+      type = dory_path_get_mount_type (path);
+    }
+  if (type != NULL)
+    {
+      gboolean ram = strcmp (type, "tmpfs") == 0 || strcmp (type, "ramfs") == 0;
+      const char *shown = g_str_has_prefix (type, "fuse.") ? type + strlen ("fuse.") : type;
+      g_autofree char *tip = ram ? g_strdup_printf ("Mount point (%s: kept in memory, gone after a restart)", type)
+                                 : g_strdup_printf ("Mount point (%s)", *type ? type : "unknown type");
+      set_badge (cell->badges[DORY_BADGE_MOUNTS], *shown ? shown : "mount", "dory-badge-mount",
+                 ram ? "dory-badge-tmpfs" : NULL, tip);
+    }
+  else
+    set_badge (cell->badges[DORY_BADGE_MOUNTS], NULL, NULL, NULL, NULL);
+}
+
+static GtkWidget *
+badge_new (void)
+{
+  GtkWidget *badge = gtk_label_new (NULL);
+
+  gtk_widget_add_css_class (badge, "dory-badge");
+  gtk_widget_set_valign (badge, GTK_ALIGN_CENTER);
+  gtk_widget_set_visible (badge, FALSE);
+  return badge;
+}
+
+/* Box with the badge labels of @cell, in DoryBadge order. */
+static GtkWidget *
+badges_box_new (Cell *cell)
+{
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3);
+
+  for (int i = 0; i < DORY_N_BADGES; i++)
+    {
+      cell->badges[i] = badge_new ();
+      gtk_box_append (GTK_BOX (box), cell->badges[i]);
+    }
+  return box;
+}
+
+/* After the git results or a badge option changed: no full rebind. */
+static void
+refresh_cell_badges (DoryBrowser *self)
+{
+  GHashTableIter iter;
+  gpointer root;
+
+  g_hash_table_iter_init (&iter, self->bound_cells);
+  while (g_hash_table_iter_next (&iter, &root, NULL))
+    {
+      Cell *cell = cell_get (root);
+      GFileInfo *info = cell ? cell_get_info (cell) : NULL;
+
+      if (info && cell->badges[DORY_BADGE_GIT_STATUS])
+        cell_update_badges (cell, info);
+    }
 }
 
 static void
@@ -374,9 +521,13 @@ name_cell_setup (GtkSignalListItemFactory *factory, GObject *object, gpointer us
   cell->label = gtk_label_new (NULL);
   gtk_label_set_xalign (GTK_LABEL (cell->label), 0.0f);
   gtk_label_set_ellipsize (GTK_LABEL (cell->label), PANGO_ELLIPSIZE_END);
-  gtk_widget_set_hexpand (cell->label, TRUE);
+  /* The badges follow the name; the name gives way when space is short. */
+  GtkWidget *badges = badges_box_new (cell);
+  gtk_widget_set_hexpand (badges, TRUE);
+  gtk_widget_set_halign (badges, GTK_ALIGN_START);
   gtk_box_append (GTK_BOX (box), cell->image);
   gtk_box_append (GTK_BOX (box), cell->label);
+  gtk_box_append (GTK_BOX (box), badges);
   cell_setup_common (self, item, box, cell);
   dory_dnd_add_drag_source (box, drag_files, self);
 }
@@ -561,7 +712,15 @@ grid_cell_setup (GtkSignalListItemFactory *factory, GObject *object, gpointer us
   int width = MAX (cell->icon_size + 24, 112);
   gtk_widget_set_size_request (box, width, -1);
   gtk_widget_set_valign (box, GTK_ALIGN_START);
-  gtk_box_append (GTK_BOX (box), cell->image);
+  /* Badges sit on the icon's lower right corner. */
+  GtkWidget *icon = gtk_overlay_new ();
+  gtk_widget_set_halign (icon, GTK_ALIGN_CENTER);
+  gtk_overlay_set_child (GTK_OVERLAY (icon), cell->image);
+  GtkWidget *badges = badges_box_new (cell);
+  gtk_widget_set_halign (badges, GTK_ALIGN_END);
+  gtk_widget_set_valign (badges, GTK_ALIGN_END);
+  gtk_overlay_add_overlay (GTK_OVERLAY (icon), badges);
+  gtk_box_append (GTK_BOX (box), icon);
   gtk_box_append (GTK_BOX (box), name_holder_new (cell->label));
   cell_setup_common (self, item, box, cell);
   dory_dnd_add_drag_source (box, drag_files, self);
@@ -611,7 +770,10 @@ cell_bind (GtkSignalListItemFactory *factory, GObject *object, gpointer user_dat
     }
 
   if (cell->column == COL_NAME)
-    cell_update_classes (cell, root, info);
+    {
+      cell_update_classes (cell, root, info);
+      cell_update_badges (cell, info);
+    }
 }
 
 /* Tumbler's supported types arrived after cells were bound: those that
@@ -1603,6 +1765,243 @@ scroll_to_top (DoryBrowser *self)
   gtk_adjustment_set_value (adj, gtk_adjustment_get_lower (adj));
 }
 
+/* ------------------------------------------------------------------ */
+/* Badges                                                               */
+/* ------------------------------------------------------------------ */
+
+#define BADGE_DELAY 700   /* ms after a change before git is asked again */
+
+static const char *const badge_settings[DORY_N_BADGES] = {
+  [DORY_BADGE_GIT_STATUS] = DORY_SETTING_SHOW_GIT_STATUS,
+  [DORY_BADGE_GIT_REPOS]  = DORY_SETTING_SHOW_GIT_REPOS,
+  [DORY_BADGE_MOUNTS]     = DORY_SETTING_SHOW_MOUNTS,
+};
+
+static void schedule_badges (DoryBrowser *self);
+
+static void
+update_git_label (DoryBrowser *self)
+{
+  DoryGitStatus *status = self->git_status;
+
+  if (self->git_label == NULL)
+    return;
+  if (status == NULL || self->kind != DORY_BROWSER_DIRECTORY
+      || !self->show_badge[DORY_BADGE_GIT_STATUS])
+    {
+      gtk_widget_set_visible (self->git_label, FALSE);
+      return;
+    }
+
+  GString *text = g_string_new ("Git: ");
+  const char *branch = dory_git_status_get_branch (status);
+  guint changed = dory_git_status_get_n_changed (status);
+  int ahead, behind;
+
+  g_string_append (text, *branch ? branch : "no branch");
+  if (changed > 0)
+    g_string_append_printf (text, ", %u changed", changed);
+  dory_git_status_get_ahead_behind (status, &ahead, &behind);
+  if (ahead > 0)
+    g_string_append_printf (text, " ↑%d", ahead);
+  if (behind > 0)
+    g_string_append_printf (text, " ↓%d", behind);
+  gtk_label_set_text (GTK_LABEL (self->git_label), text->str);
+  gtk_widget_set_visible (self->git_label, TRUE);
+  g_string_free (text, TRUE);
+}
+
+static void
+clear_git_monitor (DoryBrowser *self)
+{
+  if (self->git_monitor)
+    {
+      g_signal_handlers_disconnect_by_data (self->git_monitor, self);
+      g_file_monitor_cancel (self->git_monitor);
+      g_clear_object (&self->git_monitor);
+    }
+  g_clear_pointer (&self->git_monitor_dir, g_free);
+}
+
+static gboolean
+is_git_state_file (GFile *file)
+{
+  g_autofree char *name = file ? g_file_get_basename (file) : NULL;
+
+  return g_strcmp0 (name, "index") == 0 || g_strcmp0 (name, "HEAD") == 0;
+}
+
+/* Staging, committing and switching branches change these, not the
+ * folder shown. */
+static void
+on_git_dir_changed (GFileMonitor      *monitor,
+                    GFile             *file,
+                    GFile             *other,
+                    GFileMonitorEvent  event,
+                    gpointer           user_data)
+{
+  if (is_git_state_file (file) || is_git_state_file (other))
+    schedule_badges (user_data);
+}
+
+static void
+watch_git_dir (DoryBrowser *self, const char *git_dir)
+{
+  if (g_strcmp0 (git_dir, self->git_monitor_dir) == 0)
+    return;
+  clear_git_monitor (self);
+  if (git_dir == NULL)
+    return;
+
+  g_autoptr (GFile) dir = g_file_new_for_path (git_dir);
+  self->git_monitor = g_file_monitor_directory (dir, G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
+  if (self->git_monitor)
+    g_signal_connect (self->git_monitor, "changed", G_CALLBACK (on_git_dir_changed), self);
+  self->git_monitor_dir = g_strdup (git_dir);
+}
+
+static void
+on_git_status_done (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  g_autoptr (GError) error = NULL;
+  DoryGitStatus *status = dory_git_status_finish (result, &error);
+
+  /* Cancelled: the browser may be gone. */
+  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    return;
+
+  DoryBrowser *self = user_data;
+  g_clear_pointer (&self->git_status, dory_git_status_free);
+  self->git_status = status;
+  watch_git_dir (self, status ? dory_git_status_get_git_dir (status) : NULL);
+  refresh_cell_badges (self);
+  update_git_label (self);
+}
+
+static void
+on_git_repos_done (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  g_autoptr (GError) error = NULL;
+  GHashTable *repos = dory_git_find_repos_finish (result, &error);
+
+  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    return;
+
+  DoryBrowser *self = user_data;
+  g_clear_pointer (&self->git_repos, g_hash_table_unref);
+  self->git_repos = repos;   /* NULL when the folder cannot be read */
+  refresh_cell_badges (self);
+}
+
+/* Asks git about the folder shown; the results of a folder shown before
+ * are dropped at once, those of this one stay until the new ones come. */
+static void
+refresh_badges (DoryBrowser *self)
+{
+  GFile *dir = self->kind == DORY_BROWSER_DIRECTORY ? self->dir : NULL;
+  gboolean want_status = dir && self->show_badge[DORY_BADGE_GIT_STATUS];
+  gboolean want_repos = dir && self->show_badge[DORY_BADGE_GIT_REPOS];
+
+  g_clear_handle_id (&self->badge_timeout, g_source_remove);
+  if (self->badge_cancel)
+    {
+      g_cancellable_cancel (self->badge_cancel);
+      g_clear_object (&self->badge_cancel);
+    }
+
+  if (dir == NULL || self->badge_dir == NULL || !g_file_equal (dir, self->badge_dir))
+    {
+      g_clear_pointer (&self->git_status, dory_git_status_free);
+      g_clear_pointer (&self->git_repos, g_hash_table_unref);
+      clear_git_monitor (self);
+      g_set_object (&self->badge_dir, dir);
+    }
+  if (!want_status)
+    {
+      g_clear_pointer (&self->git_status, dory_git_status_free);
+      clear_git_monitor (self);
+    }
+  if (!want_repos)
+    g_clear_pointer (&self->git_repos, g_hash_table_unref);
+  refresh_cell_badges (self);
+  update_git_label (self);
+
+  if (!want_status && !want_repos)
+    return;
+  self->badge_cancel = g_cancellable_new ();
+  if (want_status)
+    dory_git_status_async (dir, self->badge_cancel, on_git_status_done, self);
+  if (want_repos)
+    dory_git_find_repos_async (dir, self->badge_cancel, on_git_repos_done, self);
+}
+
+static gboolean
+badge_timeout_cb (gpointer data)
+{
+  DoryBrowser *self = data;
+
+  self->badge_timeout = 0;
+  refresh_badges (self);
+  return G_SOURCE_REMOVE;
+}
+
+/* After a change in the folder or the repository: not at once, as one
+ * change tends to come with more. */
+static void
+schedule_badges (DoryBrowser *self)
+{
+  if (!self->show_badge[DORY_BADGE_GIT_STATUS] && !self->show_badge[DORY_BADGE_GIT_REPOS])
+    return;
+  if (self->badge_timeout == 0)
+    self->badge_timeout = g_timeout_add (BADGE_DELAY, badge_timeout_cb, self);
+}
+
+static gboolean
+mounts_idle_cb (gpointer data)
+{
+  DoryBrowser *self = data;
+
+  self->mounts_idle = 0;
+  refresh_cell_badges (self);
+  return G_SOURCE_REMOVE;
+}
+
+/* In an idle: the mount table in util.c is dropped by a handler of the
+ * same signal, which may run after this one. */
+static void
+on_mounts_changed (GUnixMountMonitor *monitor, gpointer user_data)
+{
+  DoryBrowser *self = user_data;
+
+  if (self->mounts_idle == 0)
+    self->mounts_idle = g_idle_add (mounts_idle_cb, self);
+}
+
+void
+dory_browser_set_show_badge (DoryBrowser *self, DoryBadge badge, gboolean show)
+{
+  g_return_if_fail (DORY_IS_BROWSER (self));
+  g_return_if_fail (badge < DORY_N_BADGES);
+
+  show = !!show;
+  if (show == self->show_badge[badge])
+    return;
+  self->show_badge[badge] = show;
+  dory_settings_set_bool (badge_settings[badge], show);
+  if (badge == DORY_BADGE_MOUNTS)
+    refresh_cell_badges (self);
+  else
+    refresh_badges (self);
+}
+
+gboolean
+dory_browser_get_show_badge (DoryBrowser *self, DoryBadge badge)
+{
+  g_return_val_if_fail (DORY_IS_BROWSER (self), FALSE);
+  g_return_val_if_fail (badge < DORY_N_BADGES, FALSE);
+  return self->show_badge[badge];
+}
+
 /* The listing follows its folder's entries; this catches the folder
  * itself going away (deleted, or its file system unmounted). */
 static void
@@ -1626,6 +2025,7 @@ on_dir_monitor_changed (GFileMonitor      *monitor,
       return;
     }
 
+  schedule_badges (self);
   switch (event)
     {
     case G_FILE_MONITOR_EVENT_CHANGED:
@@ -1655,6 +2055,7 @@ load_directory (DoryBrowser *self, GFile *dir)
   g_signal_connect (list, "notify::loading", G_CALLBACK (on_loading_changed), self);
   g_signal_connect (list, "notify::error", G_CALLBACK (on_loading_changed), self);
   refresh_free_space (self);
+  refresh_badges (self);
   update_placeholder (self);
   schedule_status (self);
 }
@@ -1712,6 +2113,7 @@ dory_browser_set_items (DoryBrowser *self, GListModel *items, DoryBrowserKind ki
   self->kind = kind;
   update_columns (self);
   set_source (self, items);
+  refresh_badges (self);
   gtk_filter_changed (GTK_FILTER (self->hidden_filter), GTK_FILTER_CHANGE_DIFFERENT);
   if (!same)
     scroll_to_top (self);
@@ -2446,6 +2848,21 @@ dory_browser_dispose (GObject *object)
   if (self->free_cancel)
     g_cancellable_cancel (self->free_cancel);
   g_clear_object (&self->free_cancel);
+  g_clear_handle_id (&self->badge_timeout, g_source_remove);
+  g_clear_handle_id (&self->mounts_idle, g_source_remove);
+  if (self->badge_cancel)
+    g_cancellable_cancel (self->badge_cancel);
+  g_clear_object (&self->badge_cancel);
+  clear_git_monitor (self);
+  if (self->mounts_handler)
+    {
+      g_signal_handler_disconnect (self->mount_monitor, self->mounts_handler);
+      self->mounts_handler = 0;
+    }
+  g_clear_object (&self->mount_monitor);
+  g_clear_pointer (&self->git_status, dory_git_status_free);
+  g_clear_pointer (&self->git_repos, g_hash_table_unref);
+  g_clear_object (&self->badge_dir);
   if (self->clipboard_handler)
     {
       g_signal_handler_disconnect (self->clipboard, self->clipboard_handler);
@@ -2473,6 +2890,7 @@ dory_browser_dispose (GObject *object)
   while ((child = gtk_widget_get_first_child (GTK_WIDGET (self))))
     gtk_widget_unparent (child);
   g_clear_object (&self->statusbar);
+  self->git_label = NULL;
   self->column_view = NULL;
   self->grid_view = NULL;
 
@@ -2561,6 +2979,11 @@ dory_browser_init (DoryBrowser *self)
 
   dory_settings_init ();
   self->show_hidden = dory_settings_get_bool (DORY_SETTING_SHOW_HIDDEN);
+  for (int i = 0; i < DORY_N_BADGES; i++)
+    self->show_badge[i] = dory_settings_get_bool (badge_settings[i]);
+  self->mount_monitor = g_unix_mount_monitor_get ();
+  self->mounts_handler = g_signal_connect (self->mount_monitor, "mounts-changed",
+                                           G_CALLBACK (on_mounts_changed), self);
   self->zoom_list = CLAMP (dory_settings_get_int (DORY_SETTING_ZOOM_LIST), 0, N_ZOOM - 1);
   self->zoom_grid = CLAMP (dory_settings_get_int (DORY_SETTING_ZOOM_GRID), 0, N_ZOOM - 1);
   self->view_mode = g_strcmp0 (dory_settings_get_string (DORY_SETTING_VIEW_MODE), "grid") == 0
@@ -2672,6 +3095,10 @@ dory_browser_init (DoryBrowser *self)
   gtk_label_set_ellipsize (GTK_LABEL (self->status_label), PANGO_ELLIPSIZE_MIDDLE);
   gtk_widget_set_hexpand (self->status_label, TRUE);
   gtk_box_append (GTK_BOX (status), self->status_label);
+  self->git_label = gtk_label_new (NULL);
+  gtk_widget_add_css_class (self->git_label, "dory-git-summary");
+  gtk_widget_set_visible (self->git_label, FALSE);
+  gtk_box_append (GTK_BOX (status), self->git_label);
   /* Not ours to place: it spans the whole window, under the panes. */
   self->statusbar = g_object_ref_sink (status);
 
