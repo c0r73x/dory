@@ -77,7 +77,9 @@ derivatives) Dory shows those instead of text.
   have no text form).  A folder shows
   the strongest state of what is inside it.  The status bar shows the
   branch, the number of changed files and how far ahead (↑) or behind (↓)
-  the upstream it is.  Needs `git`.
+  the upstream it is.  Needs `git`.  Dotfiles kept with yadm count too
+  (tracked files only, as `yadm status` shows them), and a repository
+  cloned inside another one is not shown as untracked.
 - **Git repositories**: `git` on folders that hold a repository, or the
   `folder-git` icon; the tooltip names the branch.
 - **Mount points**: the file system type on folders something is mounted

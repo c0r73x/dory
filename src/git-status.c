@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <gio/gunixmounts.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -272,7 +273,8 @@ add_tracked (DoryGitStatus *status, const char *prefix, const char *data, gsize 
 }
 
 static void
-parse_status (DoryGitStatus *status, const char *prefix, const char *data, gsize size)
+parse_status (DoryGitStatus *status, const char *top, const char *prefix,
+              const char *data, gsize size)
 {
   const char *end = data + size;
   const char *head = NULL, *oid = NULL;
@@ -321,6 +323,14 @@ parse_status (DoryGitStatus *status, const char *prefix, const char *data, gsize
         {
           path = rec + 2;
           state = DORY_GIT_UNTRACKED;
+          /* A repository of its own inside the work tree (cloned there,
+           * or a submodule that was never added): not untracked content. */
+          if (g_str_has_suffix (path, "/"))
+            {
+              g_autofree char *dotgit = g_build_filename (top, path, ".git", NULL);
+              if (g_file_test (dotgit, G_FILE_TEST_EXISTS))
+                path = NULL;
+            }
         }
 
       else if (rec[0] == '!' && rec[1] == ' ' && rec[2] != '\0')
@@ -339,32 +349,54 @@ parse_status (DoryGitStatus *status, const char *prefix, const char *data, gsize
     status->branch = g_strdup (head);
 }
 
-static void
-status_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
+/* yadm keeps the dotfiles in a repository outside the work tree ($HOME),
+ * which git cannot find from a folder.  Its path, or NULL. */
+static char *
+yadm_repo (void)
 {
-  const char *dir = task_data;
-  g_autofree char *git = g_find_program_in_path ("git");
+  const char *const bases[] = { g_get_user_data_dir (), g_get_user_config_dir () };
+
+  for (gsize i = 0; i < G_N_ELEMENTS (bases); i++)
+    {
+      g_autofree char *repo = g_build_filename (bases[i], "yadm", "repo.git", NULL);
+      g_autofree char *head = g_build_filename (repo, "HEAD", NULL);
+      if (g_file_test (head, G_FILE_TEST_IS_REGULAR))
+        return g_steal_pointer (&repo);
+    }
+  return NULL;
+}
+
+/* `git [--git-dir=@git_dir] @args...` */
+static GStrv
+git_argv (const char *git, const char *git_dir, ...)
+{
+  GStrvBuilder *builder = g_strv_builder_new ();
+  va_list ap;
+
+  g_strv_builder_add (builder, git);
+  if (git_dir != NULL)
+    g_strv_builder_take (builder, g_strconcat ("--git-dir=", git_dir, NULL));
+  va_start (ap, git_dir);
+  for (const char *arg; (arg = va_arg (ap, const char *)) != NULL;)
+    g_strv_builder_add (builder, arg);
+  va_end (ap);
+  GStrv argv = g_strv_builder_end (builder);
+  g_strv_builder_unref (builder);
+  return argv;
+}
+
+/* Top, prefix and git directory of the work tree holding @dir, as three
+ * lines; NULL when there is none.  @git_dir: an explicit repository. */
+static GStrv
+find_work_tree (const char *git, const char *dir, const char *git_dir,
+                GCancellable *cancellable, GError **error)
+{
+  g_auto (GStrv) argv = git_argv (git, git_dir, "rev-parse", "--show-toplevel", "--show-prefix",
+                                  "--absolute-git-dir", NULL);
   g_autoptr (GBytes) where = NULL;
-  g_autoptr (GBytes) out = NULL;
-  GError *error = NULL;
 
-  if (git == NULL)
-    {
-      g_task_return_pointer (task, NULL, NULL);
-      return;
-    }
-
-  const char *const rev_parse[] = {
-    git, "rev-parse", "--show-toplevel", "--show-prefix", "--absolute-git-dir", NULL
-  };
-  if (!run_git (dir, rev_parse, cancellable, &where, &error))
-    {
-      if (error)
-        g_task_return_error (task, error);
-      else
-        g_task_return_pointer (task, NULL, NULL);
-      return;
-    }
+  if (!run_git (dir, (const char *const *) argv, cancellable, &where, error))
+    return NULL;
 
   /* Three lines: top, prefix (maybe empty), git dir.  A path with a
    * newline in it does not fit that, and gets no status. */
@@ -373,21 +405,63 @@ status_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *c
   g_autofree char *copy = g_strndup (text, len);
   g_auto (GStrv) lines = g_strsplit (copy, "\n", -1);
   if (g_strv_length (lines) != 4 || *lines[0] == '\0' || *lines[2] == '\0' || *lines[3] != '\0')
+    return NULL;
+
+  /* With --git-dir git answers for any folder, even outside the work
+   * tree; only the top and what is under it belong to it. */
+  if (git_dir != NULL)
+    {
+      g_autofree char *top_slash = g_strconcat (lines[0], "/", NULL);
+      if (strcmp (dir, lines[0]) != 0 && !g_str_has_prefix (dir, top_slash))
+        return NULL;
+    }
+  g_free (lines[3]);
+  lines[3] = NULL;
+  return g_steal_pointer (&lines);
+}
+
+static void
+status_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
+{
+  const char *dir = task_data;
+  g_autofree char *git = g_find_program_in_path ("git");
+  g_autoptr (GBytes) out = NULL;
+  g_autofree char *yadm = NULL;
+  GError *error = NULL;
+
+  if (git == NULL)
     {
       g_task_return_pointer (task, NULL, NULL);
       return;
     }
-  const char *top = lines[0];
-  const char *prefix = lines[1];
+
+  g_auto (GStrv) where = find_work_tree (git, dir, NULL, cancellable, &error);
+  if (where == NULL && error == NULL && (yadm = yadm_repo ()) != NULL)
+    where = find_work_tree (git, dir, yadm, cancellable, &error);
+  if (where == NULL)
+    {
+      if (error)
+        g_task_return_error (task, error);
+      else
+        g_task_return_pointer (task, NULL, NULL);
+      return;
+    }
+  const char *top = where[0];
+  const char *prefix = where[1];
+  const char *pathspec = *prefix ? prefix : ".";
 
   /* From the top, so the paths in the output are relative to it however
-   * git is configured; --literal-pathspecs: a name like "*" is a name. */
-  const char *const status_argv[] = {
-    git, "--no-optional-locks", "--literal-pathspecs", "status", "--porcelain=v2", "-z",
-    "--branch", "--untracked-files=normal", "--ignored=matching",
-    "--", *prefix ? prefix : ".", NULL
-  };
-  if (!run_git (top, status_argv, cancellable, &out, &error))
+   * git is configured; --literal-pathspecs: a name like "*" is a name.
+   * In yadm's work tree, the home folder, everything else is untracked:
+   * neither untracked nor ignored files are looked for there. */
+  g_auto (GStrv) status_argv =
+    yadm ? git_argv (git, yadm, "--no-optional-locks", "--literal-pathspecs", "status",
+                     "--porcelain=v2", "-z", "--branch", "--untracked-files=no",
+                     "--", pathspec, NULL)
+         : git_argv (git, NULL, "--no-optional-locks", "--literal-pathspecs", "status",
+                     "--porcelain=v2", "-z", "--branch", "--untracked-files=normal",
+                     "--ignored=matching", "--", pathspec, NULL);
+  if (!run_git (top, (const char *const *) status_argv, cancellable, &out, &error))
     {
       if (error)
         g_task_return_error (task, error);
@@ -398,18 +472,17 @@ status_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *c
 
   DoryGitStatus *status = g_new0 (DoryGitStatus, 1);
   status->states = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
-  status->git_dir = g_strdup (lines[2]);
+  status->git_dir = g_strdup (where[2]);
+  gsize len;
   const char *data = g_bytes_get_data (out, &len);
-  parse_status (status, prefix, data ? data : "", data ? len : 0);
+  parse_status (status, top, prefix, data ? data : "", data ? len : 0);
 
   /* What is committed directly in the folder (one level, so cheap in big
    * trees).  Fails without commits; then nothing is tracked yet. */
-  const char *const tree_argv[] = {
-    git, "--literal-pathspecs", "ls-tree", "-z", "--name-only", "--full-name", "HEAD",
-    "--", *prefix ? prefix : ".", NULL
-  };
+  g_auto (GStrv) tree_argv = git_argv (git, yadm, "--literal-pathspecs", "ls-tree", "-z",
+                                       "--name-only", "--full-name", "HEAD", "--", pathspec, NULL);
   g_autoptr (GBytes) tree = NULL;
-  if (run_git (top, tree_argv, cancellable, &tree, NULL))
+  if (run_git (top, (const char *const *) tree_argv, cancellable, &tree, NULL))
     {
       data = g_bytes_get_data (tree, &len);
       add_tracked (status, prefix, data ? data : "", data ? len : 0);
@@ -536,6 +609,7 @@ repos_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *ca
 
   g_autoptr (GHashTable) automounts = automount_points ();
   GHashTable *repos = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+  g_autofree char *yadm = yadm_repo ();
   struct dirent *entry;
 
   while ((entry = readdir (d)) != NULL)
@@ -555,7 +629,10 @@ repos_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *ca
         continue;   /* looking inside would mount it */
       g_autofree char *dotgit = g_build_filename (child, ".git", NULL);
       struct stat st;
-      if (stat (dotgit, &st) != 0)
+      /* The home folder is yadm's work tree. */
+      if (yadm != NULL && strcmp (child, g_get_home_dir ()) == 0 && stat (yadm, &st) == 0)
+        g_set_str (&dotgit, yadm);
+      else if (stat (dotgit, &st) != 0)
         continue;
       g_hash_table_insert (repos, g_strdup (name), read_branch (child, dotgit, &st));
     }
