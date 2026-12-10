@@ -265,6 +265,7 @@ git_state_class (DoryGitState state)
 {
   switch (state)
     {
+    case DORY_GIT_IGNORED:   return "dory-git-ignored";
     case DORY_GIT_TRACKED:   return "dory-git-tracked";
     case DORY_GIT_UNTRACKED: return "dory-git-untracked";
     case DORY_GIT_ADDED:     return "dory-git-added";
@@ -283,6 +284,7 @@ git_state_icon (DoryGitState state)
 {
   switch (state)
     {
+    case DORY_GIT_IGNORED:   return "emblem-rabbitvcs-ignored";
     case DORY_GIT_TRACKED:   return "emblem-rabbitvcs-normal";
     case DORY_GIT_UNTRACKED: return "emblem-rabbitvcs-unversioned";
     case DORY_GIT_ADDED:     return "emblem-rabbitvcs-added";

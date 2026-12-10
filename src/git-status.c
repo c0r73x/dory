@@ -18,6 +18,7 @@ struct _DoryGitStatus
 {
   GHashTable *states;        /* entry name -> GINT_TO_POINTER (DoryGitState) */
   gboolean all_untracked;    /* the folder is inside an untracked one */
+  gboolean all_ignored;      /* the folder is, or is inside, an ignored one */
   char *branch;
   int ahead, behind;
   guint n_changed;
@@ -40,9 +41,15 @@ dory_git_status_lookup (DoryGitStatus *status, const char *name)
 {
   g_return_val_if_fail (status != NULL, DORY_GIT_NONE);
 
+  /* Files added with --force inside an ignored folder have their own. */
+  DoryGitState state = GPOINTER_TO_INT (g_hash_table_lookup (status->states, name));
+  if (state != DORY_GIT_NONE)
+    return state;
+  if (status->all_ignored)
+    return DORY_GIT_IGNORED;
   if (status->all_untracked)
     return DORY_GIT_UNTRACKED;
-  return GPOINTER_TO_INT (g_hash_table_lookup (status->states, name));
+  return DORY_GIT_NONE;
 }
 
 const char *
@@ -75,7 +82,8 @@ dory_git_state_letter (DoryGitState state)
 {
   switch (state)
     {
-    case DORY_GIT_TRACKED:   return "";   /* only ever an emblem */
+    case DORY_GIT_IGNORED:   return "";   /* these two only ever an emblem */
+    case DORY_GIT_TRACKED:   return "";
     case DORY_GIT_UNTRACKED: return "U";
     case DORY_GIT_ADDED:     return "A";
     case DORY_GIT_RENAMED:   return "R";
@@ -91,6 +99,7 @@ dory_git_state_describe (DoryGitState state)
 {
   switch (state)
     {
+    case DORY_GIT_IGNORED:   return "Ignored";
     case DORY_GIT_TRACKED:   return "Unchanged";
     case DORY_GIT_UNTRACKED: return "Untracked";
     case DORY_GIT_ADDED:     return "Added";
@@ -207,6 +216,33 @@ add_path (DoryGitStatus *status, const char *prefix, const char *path, DoryGitSt
     }
 }
 
+/* An ignored path ("! path" record).  Marks only the entry that matches
+ * itself: a folder holding ignored files is not ignored.  Not counted as
+ * changed. */
+static void
+add_ignored (DoryGitStatus *status, const char *prefix, const char *path)
+{
+  size_t plen = strlen (prefix);
+
+  if (strncmp (path, prefix, plen) == 0)
+    {
+      const char *rest = path + plen;
+      const char *slash = strchr (rest, '/');
+
+      if (*rest == '\0')
+        status->all_ignored = TRUE;   /* the folder itself */
+      else if (slash == NULL || slash[1] == '\0')
+        {
+          g_autofree char *name = slash ? g_strndup (rest, (gsize) (slash - rest)) : g_strdup (rest);
+          if (!g_hash_table_contains (status->states, name))
+            g_hash_table_insert (status->states, g_steal_pointer (&name),
+                                 GINT_TO_POINTER (DORY_GIT_IGNORED));
+        }
+    }
+  else if (g_str_has_suffix (path, "/") && g_str_has_prefix (prefix, path))
+    status->all_ignored = TRUE;       /* an ignored folder above this one */
+}
+
 /* Entries of the folder in HEAD: `git ls-tree -z --name-only` output,
  * paths relative to the top.  Marks those with no other state tracked;
  * not counted as changed. */
@@ -287,6 +323,9 @@ parse_status (DoryGitStatus *status, const char *prefix, const char *data, gsize
           state = DORY_GIT_UNTRACKED;
         }
 
+      else if (rec[0] == '!' && rec[1] == ' ' && rec[2] != '\0')
+        add_ignored (status, prefix, rec + 2);
+
       if (path != NULL && *path != '\0')
         add_path (status, prefix, path, state);
       rec = next;
@@ -345,7 +384,8 @@ status_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *c
    * git is configured; --literal-pathspecs: a name like "*" is a name. */
   const char *const status_argv[] = {
     git, "--no-optional-locks", "--literal-pathspecs", "status", "--porcelain=v2", "-z",
-    "--branch", "--untracked-files=normal", "--", *prefix ? prefix : ".", NULL
+    "--branch", "--untracked-files=normal", "--ignored=matching",
+    "--", *prefix ? prefix : ".", NULL
   };
   if (!run_git (top, status_argv, cancellable, &out, &error))
     {

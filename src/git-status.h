@@ -12,7 +12,8 @@ G_BEGIN_DECLS
 /* Ordered: a folder shows the highest state of what is inside it. */
 typedef enum
 {
-  DORY_GIT_NONE = 0,   /* not in git: ignored, or not in a work tree */
+  DORY_GIT_NONE = 0,   /* not in a work tree */
+  DORY_GIT_IGNORED,    /* matches .gitignore (the entry itself) */
   DORY_GIT_TRACKED,    /* committed and unchanged */
   DORY_GIT_UNTRACKED,
   DORY_GIT_ADDED,      /* new in the index */
