@@ -105,6 +105,8 @@ struct _DoryBrowser
   char *git_monitor_dir;
   GUnixMountMonitor *mount_monitor;
   gulong mounts_handler;
+  GtkIconTheme *icon_theme;     /* badges are icons only when it has them */
+  gulong icon_theme_handler;
   guint mounts_idle;
   GtkWidget *git_label;         /* in the status bar */
   GListModel *source;           /* dir_list or the items given to set_items */
@@ -166,7 +168,10 @@ typedef struct
   gboolean grid;
   int icon_size;
   GCancellable *thumb_cancel;
-  GtkWidget *badges[DORY_N_BADGES];   /* name cells only */
+  /* Name cells only: per badge a text label and an icon, of which at
+   * most one shows (the icon when the icon theme has it). */
+  GtkWidget *badges[DORY_N_BADGES];
+  GtkWidget *badge_icons[DORY_N_BADGES];
 } Cell;
 
 static void
@@ -219,21 +224,40 @@ cell_update_classes (Cell *cell, GtkWidget *widget, GFileInfo *info)
     gtk_widget_remove_css_class (widget, "dory-dimmed");
 }
 
-/* @text NULL hides the badge. */
-static void
-set_badge (GtkWidget *badge, const char *text, const char *kind_class,
-           const char *state_class, const char *tooltip)
+static gboolean
+have_icon (GtkWidget *widget, const char *name)
 {
-  if (text == NULL || *text == '\0')
+  return gtk_icon_theme_has_icon (gtk_icon_theme_get_for_display (gtk_widget_get_display (widget)),
+                                  name);
+}
+
+/* Shows badge @which of @cell as the icon @icon_name when the icon theme
+ * has it, else as @text.  Both NULL hides the badge. */
+static void
+set_badge (Cell *cell, DoryBadge which, const char *icon_name, const char *text,
+           const char *kind_class, const char *state_class, const char *tooltip)
+{
+  GtkWidget *label = cell->badges[which];
+  GtkWidget *image = cell->badge_icons[which];
+  gboolean use_icon = icon_name != NULL && have_icon (image, icon_name);
+  gboolean use_text = !use_icon && text != NULL && *text != '\0';
+
+  if (use_icon)
     {
-      gtk_widget_set_visible (badge, FALSE);
-      return;
+      const char *classes[] = { "dory-badge-icon", kind_class, state_class, NULL };
+      gtk_image_set_from_icon_name (GTK_IMAGE (image), icon_name);
+      gtk_widget_set_css_classes (image, classes);
+      gtk_widget_set_tooltip_text (image, tooltip);
     }
-  const char *classes[] = { "dory-badge", kind_class, state_class, NULL };
-  gtk_label_set_text (GTK_LABEL (badge), text);
-  gtk_widget_set_css_classes (badge, classes);
-  gtk_widget_set_tooltip_text (badge, tooltip);
-  gtk_widget_set_visible (badge, TRUE);
+  if (use_text)
+    {
+      const char *classes[] = { "dory-badge", kind_class, state_class, NULL };
+      gtk_label_set_text (GTK_LABEL (label), text);
+      gtk_widget_set_css_classes (label, classes);
+      gtk_widget_set_tooltip_text (label, tooltip);
+    }
+  gtk_widget_set_visible (image, use_icon);
+  gtk_widget_set_visible (label, use_text);
 }
 
 static const char *
@@ -251,12 +275,90 @@ git_state_class (DoryGitState state)
     }
 }
 
+/* Emblems some icon themes have (from RabbitVCS); none for renamed, which
+ * shows as modified. */
+static const char *
+git_state_icon (DoryGitState state)
+{
+  switch (state)
+    {
+    case DORY_GIT_UNTRACKED: return "emblem-rabbitvcs-unversioned";
+    case DORY_GIT_ADDED:     return "emblem-rabbitvcs-added";
+    case DORY_GIT_RENAMED:
+    case DORY_GIT_MODIFIED:  return "emblem-rabbitvcs-modified";
+    case DORY_GIT_CONFLICT:  return "emblem-rabbitvcs-conflicted";
+    case DORY_GIT_NONE:
+    default:                 return NULL;
+    }
+}
+
+#define REPO_FOLDER_ICON "folder-git"
+#define TEMP_FOLDER_ICON "folder-temp"
+#define MOUNT_ICON       "emblem-mounted"
+
+static gboolean
+fs_type_is_ram (const char *type)
+{
+  return g_strcmp0 (type, "tmpfs") == 0 || g_strcmp0 (type, "ramfs") == 0;
+}
+
+static char *
+mount_tooltip (const char *type)
+{
+  if (fs_type_is_ram (type))
+    return g_strdup_printf ("Mount point (%s: kept in memory, gone after a restart)", type);
+  return g_strdup_printf ("Mount point (%s)", *type ? type : "unknown type");
+}
+
+/* Branch of the repository at the folder entry @name, or NULL. */
+static const char *
+cell_repo_branch (Cell *cell, GFileInfo *info)
+{
+  DoryBrowser *self = cell->browser;
+  const char *name = g_file_info_get_name (info);
+
+  if (self->kind != DORY_BROWSER_DIRECTORY || name == NULL || !dory_info_is_dir (info)
+      || !self->show_badge[DORY_BADGE_GIT_REPOS] || self->git_repos == NULL)
+    return NULL;
+  return g_hash_table_lookup (self->git_repos, name);
+}
+
+static char *
+repo_tooltip (const char *branch)
+{
+  return *branch ? g_strdup_printf ("Git repository, on %s", branch) : g_strdup ("Git repository");
+}
+
+/* A folder icon that stands in for a badge (repository, tmpfs), with its
+ * tooltip, or NULL. */
+static const char *
+cell_folder_icon (Cell *cell, GFileInfo *info, const char *path, char **tooltip)
+{
+  const char *branch = cell_repo_branch (cell, info);
+
+  if (branch != NULL && have_icon (cell->image, REPO_FOLDER_ICON))
+    {
+      *tooltip = repo_tooltip (branch);
+      return REPO_FOLDER_ICON;
+    }
+  if (cell->browser->show_badge[DORY_BADGE_MOUNTS])
+    {
+      const char *type = dory_path_get_mount_type (path);
+
+      if (fs_type_is_ram (type) && have_icon (cell->image, TEMP_FOLDER_ICON))
+        {
+          *tooltip = mount_tooltip (type);
+          return TEMP_FOLDER_ICON;
+        }
+    }
+  return NULL;
+}
+
 static void
 cell_update_badges (Cell *cell, GFileInfo *info)
 {
   DoryBrowser *self = cell->browser;
   const char *name = g_file_info_get_name (info);
-  gboolean is_dir = dory_info_is_dir (info);
   /* Git results are for the entries of the folder shown. */
   gboolean here = self->kind == DORY_BROWSER_DIRECTORY && name != NULL;
 
@@ -267,25 +369,23 @@ cell_update_badges (Cell *cell, GFileInfo *info)
   DoryGitState state = DORY_GIT_NONE;
   if (here && self->show_badge[DORY_BADGE_GIT_STATUS] && self->git_status)
     state = dory_git_status_lookup (self->git_status, name);
-  set_badge (cell->badges[DORY_BADGE_GIT_STATUS], dory_git_state_letter (state),
+  set_badge (cell, DORY_BADGE_GIT_STATUS, git_state_icon (state), dory_git_state_letter (state),
              "dory-badge-git", git_state_class (state), dory_git_state_describe (state));
 
-  /* Repository */
-  const char *branch = NULL;
-  if (here && is_dir && self->show_badge[DORY_BADGE_GIT_REPOS] && self->git_repos)
-    branch = g_hash_table_lookup (self->git_repos, name);
-  if (branch != NULL)
+  /* Repository: the folder icon says it when the theme has one. */
+  const char *branch = cell_repo_branch (cell, info);
+  if (branch != NULL && !have_icon (cell->image, REPO_FOLDER_ICON))
     {
-      g_autofree char *tip = *branch ? g_strdup_printf ("Git repository, on %s", branch)
-                                     : g_strdup ("Git repository");
-      set_badge (cell->badges[DORY_BADGE_GIT_REPOS], "git", "dory-badge-repo", NULL, tip);
+      g_autofree char *tip = repo_tooltip (branch);
+      set_badge (cell, DORY_BADGE_GIT_REPOS, NULL, "git", "dory-badge-repo", NULL, tip);
     }
   else
-    set_badge (cell->badges[DORY_BADGE_GIT_REPOS], NULL, NULL, NULL, NULL);
+    set_badge (cell, DORY_BADGE_GIT_REPOS, NULL, NULL, NULL, NULL, NULL);
 
-  /* Mount point */
+  /* Mount point.  A tmpfs folder without its own folder icon keeps the
+   * text badge, whose colour sets it apart. */
   const char *type = NULL;
-  if (is_dir && self->show_badge[DORY_BADGE_MOUNTS])
+  if (dory_info_is_dir (info) && self->show_badge[DORY_BADGE_MOUNTS])
     {
       GFile *file = dory_info_get_file (info);
       g_autofree char *path = file ? g_file_get_path (file) : NULL;
@@ -293,15 +393,15 @@ cell_update_badges (Cell *cell, GFileInfo *info)
     }
   if (type != NULL)
     {
-      gboolean ram = strcmp (type, "tmpfs") == 0 || strcmp (type, "ramfs") == 0;
+      gboolean ram = fs_type_is_ram (type);
       const char *shown = g_str_has_prefix (type, "fuse.") ? type + strlen ("fuse.") : type;
-      g_autofree char *tip = ram ? g_strdup_printf ("Mount point (%s: kept in memory, gone after a restart)", type)
-                                 : g_strdup_printf ("Mount point (%s)", *type ? type : "unknown type");
-      set_badge (cell->badges[DORY_BADGE_MOUNTS], *shown ? shown : "mount", "dory-badge-mount",
+      g_autofree char *tip = mount_tooltip (type);
+      const char *icon = ram && !have_icon (cell->image, TEMP_FOLDER_ICON) ? NULL : MOUNT_ICON;
+      set_badge (cell, DORY_BADGE_MOUNTS, icon, *shown ? shown : "mount", "dory-badge-mount",
                  ram ? "dory-badge-tmpfs" : NULL, tip);
     }
   else
-    set_badge (cell->badges[DORY_BADGE_MOUNTS], NULL, NULL, NULL, NULL);
+    set_badge (cell, DORY_BADGE_MOUNTS, NULL, NULL, NULL, NULL, NULL);
 }
 
 static GtkWidget *
@@ -321,15 +421,26 @@ badges_box_new (Cell *cell)
 {
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3);
 
+  /* Emblems: text height in the list, a quarter of the icon in the grid. */
+  int icon_px = cell->grid ? MAX (16, cell->icon_size / 4) : 16;
+
   for (int i = 0; i < DORY_N_BADGES; i++)
     {
       cell->badges[i] = badge_new ();
+      cell->badge_icons[i] = gtk_image_new ();
+      gtk_image_set_pixel_size (GTK_IMAGE (cell->badge_icons[i]), icon_px);
+      gtk_widget_set_valign (cell->badge_icons[i], GTK_ALIGN_CENTER);
+      gtk_widget_set_visible (cell->badge_icons[i], FALSE);
+      gtk_box_append (GTK_BOX (box), cell->badge_icons[i]);
       gtk_box_append (GTK_BOX (box), cell->badges[i]);
     }
   return box;
 }
 
-/* After the git results or a badge option changed: no full rebind. */
+static void cell_set_icon (Cell *cell, GFileInfo *info);
+
+/* After the git results, a badge option or the icon theme changed: no
+ * full rebind. */
 static void
 refresh_cell_badges (DoryBrowser *self)
 {
@@ -343,7 +454,11 @@ refresh_cell_badges (DoryBrowser *self)
       GFileInfo *info = cell ? cell_get_info (cell) : NULL;
 
       if (info && cell->badges[DORY_BADGE_GIT_STATUS])
-        cell_update_badges (cell, info);
+        {
+          if (dory_info_is_dir (info))
+            cell_set_icon (cell, info);   /* repository and tmpfs folder icons */
+          cell_update_badges (cell, info);
+        }
     }
 }
 
@@ -360,7 +475,8 @@ static void
 cell_set_icon (Cell *cell, GFileInfo *info)
 {
   GIcon *icon = NULL;
-  g_autoptr (GIcon) remote = NULL;
+  g_autoptr (GIcon) folder = NULL;
+  g_autofree char *tooltip = NULL;
 
   if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_STANDARD_ICON))
     icon = g_file_info_get_icon (info);
@@ -368,10 +484,14 @@ cell_set_icon (Cell *cell, GFileInfo *info)
     {
       GFile *file = dory_info_get_file (info);
       g_autofree char *path = file != NULL ? g_file_get_path (file) : NULL;
+      const char *special = cell->badges[DORY_BADGE_GIT_STATUS] ? cell_folder_icon (cell, info, path, &tooltip) : NULL;
 
-      if (dory_path_is_network_mount (path))
-        icon = remote = g_themed_icon_new_with_default_fallbacks ("folder-remote");
+      if (special != NULL)
+        icon = folder = g_themed_icon_new (special);
+      else if (dory_path_is_network_mount (path))
+        icon = folder = g_themed_icon_new_with_default_fallbacks ("folder-remote");
     }
+  gtk_widget_set_tooltip_text (cell->image, tooltip);
   if (icon)
     gtk_image_set_from_gicon (GTK_IMAGE (cell->image), icon);
   else
@@ -1977,6 +2097,12 @@ on_mounts_changed (GUnixMountMonitor *monitor, gpointer user_data)
     self->mounts_idle = g_idle_add (mounts_idle_cb, self);
 }
 
+static void
+on_icon_theme_changed (GtkIconTheme *theme, gpointer user_data)
+{
+  refresh_cell_badges (DORY_BROWSER (user_data));
+}
+
 void
 dory_browser_set_show_badge (DoryBrowser *self, DoryBadge badge, gboolean show)
 {
@@ -2860,6 +2986,12 @@ dory_browser_dispose (GObject *object)
       self->mounts_handler = 0;
     }
   g_clear_object (&self->mount_monitor);
+  if (self->icon_theme_handler)
+    {
+      g_signal_handler_disconnect (self->icon_theme, self->icon_theme_handler);
+      self->icon_theme_handler = 0;
+    }
+  g_clear_object (&self->icon_theme);
   g_clear_pointer (&self->git_status, dory_git_status_free);
   g_clear_pointer (&self->git_repos, g_hash_table_unref);
   g_clear_object (&self->badge_dir);
@@ -2984,6 +3116,13 @@ dory_browser_init (DoryBrowser *self)
   self->mount_monitor = g_unix_mount_monitor_get ();
   self->mounts_handler = g_signal_connect (self->mount_monitor, "mounts-changed",
                                            G_CALLBACK (on_mounts_changed), self);
+  GdkDisplay *display = gdk_display_get_default ();
+  if (display != NULL)
+    {
+      self->icon_theme = g_object_ref (gtk_icon_theme_get_for_display (display));
+      self->icon_theme_handler = g_signal_connect (self->icon_theme, "changed",
+                                                   G_CALLBACK (on_icon_theme_changed), self);
+    }
   self->zoom_list = CLAMP (dory_settings_get_int (DORY_SETTING_ZOOM_LIST), 0, N_ZOOM - 1);
   self->zoom_grid = CLAMP (dory_settings_get_int (DORY_SETTING_ZOOM_GRID), 0, N_ZOOM - 1);
   self->view_mode = g_strcmp0 (dory_settings_get_string (DORY_SETTING_VIEW_MODE), "grid") == 0

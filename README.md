@@ -66,17 +66,22 @@ Dory remembers the sidebar, preview pane, view, zoom and pane widths in
 ## Badges
 
 Small labels after a name in the list view, on the icon in the grid
-view.  Each kind can be turned off under Badges in the main menu.
+view.  Each kind can be turned off under Badges in the main menu.  When
+the icon theme has emblems for them (RabbitVCS's `emblem-rabbitvcs-*`,
+`emblem-mounted`, `folder-git`, `folder-temp`, as in Papirus and its
+derivatives) Dory shows those instead of text.
 
 - **Git status**: `M` modified, `A` added, `R` renamed, `U` untracked,
-  `!` conflict.  A folder shows the strongest state of what is inside it.
-  The status bar shows the branch, the number of changed files and how
-  far ahead (↑) or behind (↓) the upstream it is.  Needs `git`.
-- **Git repositories**: `git` on folders that hold a repository; the
-  tooltip names the branch.
+  `!` conflict (as emblems, renamed looks like modified).  A folder shows
+  the strongest state of what is inside it.  The status bar shows the
+  branch, the number of changed files and how far ahead (↑) or behind (↓)
+  the upstream it is.  Needs `git`.
+- **Git repositories**: `git` on folders that hold a repository, or the
+  `folder-git` icon; the tooltip names the branch.
 - **Mount points**: the file system type on folders something is mounted
-  on (`ext4`, `nfs4`, `sshfs`).  `tmpfs` and `ramfs`, whose contents are
-  gone after a restart, have their own colour.
+  on (`ext4`, `nfs4`, `sshfs`), or a plug emblem with the type in its
+  tooltip.  `tmpfs` and `ramfs`, whose contents are gone after a restart,
+  have their own colour, or the `folder-temp` icon.
 
 ## Preview scripts
 
@@ -118,7 +123,8 @@ dory-browser columnview label { text-shadow: 0 1px 2px black; }
 
 /* Badges: .dory-badge, plus .dory-git-modified, .dory-git-added,
  * .dory-git-renamed, .dory-git-untracked, .dory-git-conflict,
- * .dory-badge-repo, .dory-badge-mount and .dory-badge-tmpfs: */
+ * .dory-badge-repo, .dory-badge-mount and .dory-badge-tmpfs; emblems
+ * carry .dory-badge-icon instead of .dory-badge: */
 .dory-badge.dory-badge-tmpfs { background-color: crimson; }
 ```
 
