@@ -123,8 +123,9 @@ dory-browser columnview label { text-shadow: 0 1px 2px black; }
 /* The status bar at the bottom: */
 .dory-statusbar { padding: 4px 8px; }
 
-/* Badges: .dory-badge, plus .dory-git-tracked, .dory-git-ignored, .dory-git-modified, .dory-git-added,
- * .dory-git-renamed, .dory-git-untracked, .dory-git-conflict,
+/* Badges: .dory-badge, plus .dory-git-tracked, .dory-git-ignored,
+ * .dory-git-modified, .dory-git-added, .dory-git-renamed,
+ * .dory-git-untracked, .dory-git-conflict,
  * .dory-badge-repo, .dory-badge-mount and .dory-badge-tmpfs; emblems
  * carry .dory-badge-icon instead of .dory-badge: */
 .dory-badge.dory-badge-tmpfs { background-color: crimson; }
